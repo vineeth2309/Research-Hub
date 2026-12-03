@@ -1,0 +1,13 @@
+__pycache__/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+.venv/
+web/node_modules/
+# hub data must never be committed
+hub.sqlite3*
+blobs/
+# local settings and credentials for docker compose
+.env
