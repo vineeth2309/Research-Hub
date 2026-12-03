@@ -29,7 +29,16 @@ run.summary({"val/accuracy": 0.93, "val/loss": {"value": 0.21, "direction": "min
 run.finish("93% after 10 epochs. Next: cosine schedule.")                     # or run.fail("OOM at step 200")
 ```
 
-Numbers can be Python floats, numpy scalars or 0-d tensors. If the hub is unreachable, metric and note calls
+Numbers can be Python floats, numpy scalars or 0-d tensors. A value that is not a finite number (a loss gone NaN,
+an overflow to inf) is kept: the chart ends the line there, marks those steps in red and names the first one, so
+you see when a run blew up instead of a curve that stops for no reason. Over the API, send such a value as `"nan"`,
+`"inf"` or `"-inf"` (or `null` for NaN, which is what JavaScript sends); it comes back as `[step, null, "nan"]`.
+
+Long runs stay quick: the charts ask for about 2,000 points per curve and the hub keeps each stretch's lowest and
+highest value, so spikes and NaNs are never thinned away. `GET /api/runs/<run>/metrics` returns every point, or
+about `?points=N` of them; the **JSON** button on the Metrics tab downloads them all.
+
+If the hub is unreachable, metric and note calls
 are saved to `~/.cache/research_hub/spool` and replayed on the next call, so an outage never stops training.
 
 `run.log` is cheap to call on every step: points are sent in batches, at most every two seconds or 500 points,
@@ -190,8 +199,11 @@ run.log_eval([row, ...], step=1000, epoch=2, eval_set="pets@2.0:val", negatives=
   fractions of it, 0 to 1). The image is stored smaller, so the client sends its real size along as `size` and the
   hub keeps the boxes as fractions of it; do not rescale them yourself. Send `true.boxes` and `pred.boxes` in the
   same row. If you post rows over the API with an image you uploaded yourself, send `"size": [width, height]`.
-- Images are stored as WebP (longest side 512 px), prediction maps as 8-bit PNG (192 px), ground-truth masks as
-  1-bit PNG. Uploads are content-addressed: an image sent again costs nothing.
+- Images are stored as WebP with their longest side at 512 px, ground-truth masks as 1-bit PNG at the same size,
+  and prediction maps as 8-bit PNG at 3/8 of it (192 px). For fine detail, raise it per call with
+  `run.log_eval(..., image_size=1024)`, for every call with `HUB_IMAGE_SIZE=1024`, or with `--image-size` on
+  `hub run eval`; anything from 64 to 4096. Images already logged keep their size until logged again. Uploads are
+  content-addressed: an image sent again costs nothing.
 - Logging the same sample at a later step adds a checkpoint to its timeline. Logging it again at the same step
   overwrites only the fields you send.
 - To take something back, log the row again with a null (`None`) for that mask, heatmap or fact, and `[]` for

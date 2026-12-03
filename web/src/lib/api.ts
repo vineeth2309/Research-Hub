@@ -88,7 +88,10 @@ export interface Design {
   graph: DesignGraph; history: { rev: number; author: string; note: string; n_nodes: number; created: string }[]; proposals: DesignProposal[]; comments: Comment[];
   runs: { slug: string; title: string; owner: string; status: string; dst: string }[];
 }
-export type Series = [number, number][];
+/** A metric series in step order: [step, value], or [step, null, "nan" | "inf" | "-inf"] where the value was not a finite number. */
+export type Series = [number, number | null, string?][];
+/** How many points per series the dashboard asks for; the hub keeps each stretch's highest and lowest value. */
+export const CHART_POINTS = 2000;
 export type Metrics = Record<string, Series>;
 export interface Post { slug: string; project?: string; topic: string; owner: string; kind: string; basis: string; title: string; body: string; revision: number; created: string; updated: string; comment_count?: number; refs: string[]; referenced_by?: string[]; citations?: { title: string; url: string; venue: string }[]; comments?: Comment[] }
 export interface Message { id: number; channel: string; parent_id: number | null; author: string; author_kind?: string; body: string; created: string }

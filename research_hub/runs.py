@@ -4,10 +4,24 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import re
 import secrets
 
-from .core import DATASET_REF, Conflict, Forbidden, HubError, NotFound, choice, hash_token, now, rows, slug, text
+from .core import (
+    DATASET_REF,
+    Conflict,
+    Forbidden,
+    HubError,
+    NotFound,
+    choice,
+    hash_token,
+    now,
+    number,
+    rows,
+    slug,
+    text,
+)
 
 STATUSES = ("planned", "running", "finished", "failed", "abandoned")
 TERMINAL = ("finished", "failed", "abandoned")
@@ -221,7 +235,7 @@ class Runs:
         for comment in comments:
             conn.execute("DELETE FROM comments WHERE id=?", (comment,))
             conn.execute("DELETE FROM search WHERE ref=?", (f"comment:{comment}",))
-        for table in ("run_topics", "run_notes", "metrics", "run_summary", "artifacts", "charts", "model_graphs",
+        for table in ("run_topics", "run_notes", "metrics", "metric_nonfinite", "run_summary", "artifacts", "charts", "model_graphs",
                       "eval_results", "eval_layers", "eval_columns", "run_steps"):
             conn.execute(f"DELETE FROM {table} WHERE run=?", (run_slug,))
         conn.execute("DELETE FROM links WHERE src=? OR dst=?", (ref, ref))
@@ -246,22 +260,32 @@ class Runs:
 
     # ----------------------------------------------------------------- logging
     def log_metrics(self, actor, run_slug, points: list) -> int:
+        """Store metric points. A value that is not a finite number (NaN, inf, -inf, sent as a number, as the strings
+        "nan", "inf", "-inf", or as null for NaN) is kept too, so a loss that blows up shows where it did."""
         if not isinstance(points, list) or not points:
             raise HubError("points must be a non-empty list of {key, step, value}")
-        out, ts = [], now()
+        finite, odd, ts = [], [], now()
         for p in points:
             try:
-                key, step, value = str(p["key"]), int(p["step"]), float(p["value"])
+                key, step = str(p["key"]), int(p["step"])
+                value = math.nan if p["value"] is None else float(p["value"])
             except (KeyError, TypeError, ValueError):
                 raise HubError(f"bad metric point {p!r}; need key, integer step, numeric value") from None
             if not METRIC_KEY.fullmatch(key):
                 raise HubError(f"metric key {key!r} must use letters, digits, _ . / -")
-            if value != value or value in (float("inf"), float("-inf")):
-                raise HubError(f"metric {key} at step {step} is not finite")
-            out.append((run_slug, key, step, value, ts))
+            if math.isfinite(value):
+                finite.append((run_slug, key, step, value, ts))
+            else:
+                odd.append((run_slug, key, step, "nan" if math.isnan(value) else "inf" if value > 0 else "-inf", ts))
         with self.connect(write=True) as conn:
             self._writable(conn, actor, run_slug)
-            conn.executemany("INSERT OR REPLACE INTO metrics VALUES(?,?,?,?,?)", out)
+            conn.executemany("INSERT OR REPLACE INTO metrics VALUES(?,?,?,?,?)", finite)
+            if finite and conn.execute("SELECT 1 FROM metric_nonfinite WHERE run=? LIMIT 1", (run_slug,)).fetchone():
+                conn.executemany("DELETE FROM metric_nonfinite WHERE run=? AND key=? AND step=?", [p[:3] for p in finite])
+            if odd:
+                conn.executemany("DELETE FROM metrics WHERE run=? AND key=? AND step=?", [p[:3] for p in odd])
+                conn.executemany("INSERT OR REPLACE INTO metric_nonfinite VALUES(?,?,?,?,?)", odd)
+            out = finite + odd
             last = max((p[2] for p in out if not p[1].startswith("system/")), default=None)  # system metrics count seconds
             if last is not None:
                 conn.execute("INSERT INTO run_steps VALUES(?,?) ON CONFLICT(run) DO UPDATE SET "
@@ -293,8 +317,10 @@ class Runs:
                 if not isinstance(spec, dict):
                     spec = {"value": spec}
                 direction = choice(spec.get("direction", "max"), ("max", "min", "none"), "direction")
-                conn.execute("INSERT OR REPLACE INTO run_summary VALUES(?,?,?,?)",
-                             (run_slug, str(key)[:80], float(spec["value"]), direction))
+                value = number(spec.get("value"), f"summary {key}")
+                if value is None:
+                    raise HubError(f"summary {key} needs a value")
+                conn.execute("INSERT OR REPLACE INTO run_summary VALUES(?,?,?,?)", (run_slug, str(key)[:80], value, direction))
             conn.execute("UPDATE runs SET updated=? WHERE slug=?", (now(), run_slug))
             self._event(conn, actor["name"], "run.summary", f"run:{run_slug}", ", ".join(map(str, values)), run["project"])
             return self._get_run(conn, run_slug)
@@ -352,8 +378,8 @@ class Runs:
                                                                  (run["parent"],))}
             for m in run["summary_metrics"]:
                 m["parent_value"] = parent.get(m["key"])
-        run["metric_keys"] = [r[0] for r in conn.execute("SELECT DISTINCT key FROM metrics WHERE run=? ORDER BY key",
-                                                         (run_slug,))]
+        run["metric_keys"] = [r[0] for r in conn.execute("SELECT key FROM metrics WHERE run=? UNION SELECT key FROM "
+                                                         "metric_nonfinite WHERE run=? ORDER BY key", (run_slug, run_slug))]
         last = conn.execute("SELECT last_step FROM run_steps WHERE run=?", (run_slug,)).fetchone()
         run["last_step"] = last[0] if last else None
         run["charts"] = conn.execute("SELECT COUNT(DISTINCT name) FROM charts WHERE run=?", (run_slug,)).fetchone()[0]
@@ -436,17 +462,28 @@ class Runs:
                 "GROUP BY s.key ORDER BY n DESC, s.key", (project,)))
             return {"runs": out, "total": total, "columns": columns, "available": keys}
 
-    def metrics(self, run_slug, keys=None) -> dict:
+    @staticmethod
+    def _series(conn, run_slug, keys=None, points=0) -> dict:
+        """Every metric series of a run as [step, value] in step order; a point that is not a finite number is
+        [step, null, "nan" | "inf" | "-inf"]. With `points`, each series is cut down to about that many."""
+        where, args = "run=?", [run_slug]
+        if keys:
+            where += f" AND key IN ({','.join('?' * len(keys))})"
+            args += list(keys)
+        out: dict[str, list] = {}
+        for r in conn.execute(f"SELECT key,step,value FROM metrics WHERE {where} ORDER BY key, step", args):
+            out.setdefault(r["key"], []).append([r["step"], r["value"]])
+        odd: dict[str, list] = {}
+        for r in conn.execute(f"SELECT key,step,value FROM metric_nonfinite WHERE {where} ORDER BY key, step", args):
+            odd.setdefault(r["key"], []).append([r["step"], None, r["value"]])
+        for key, extra in odd.items():
+            out[key] = sorted(out.get(key, []) + extra, key=lambda p: p[0])
+        return {k: downsample(v, points) for k, v in sorted(out.items())}
+
+    def metrics(self, run_slug, keys=None, points=0) -> dict:
         with self.connect() as conn:
             self._load_run(conn, run_slug)
-            sql, args = "SELECT key,step,value FROM metrics WHERE run=?", [run_slug]
-            if keys:
-                sql += f" AND key IN ({','.join('?' * len(keys))})"
-                args += list(keys)
-            out: dict[str, list] = {}
-            for r in conn.execute(sql + " ORDER BY key, step", args):
-                out.setdefault(r["key"], []).append([r["step"], r["value"]])
-            return out
+            return self._series(conn, run_slug, keys, points)
 
     def config_text(self, run_slug) -> str:
         with self.connect() as conn:
@@ -454,7 +491,7 @@ class Runs:
         path = self.db.blob_path(run["config_sha"])
         return path.read_text(errors="replace") if path else ""
 
-    def compare(self, slugs: list[str]) -> dict:
+    def compare(self, slugs: list[str], points=0) -> dict:
         """Summary values, metric curves and a config diff for 2-8 runs."""
         slugs = [s for s in slugs if s][:8]
         if len(slugs) < 2:
@@ -467,8 +504,8 @@ class Runs:
                 "SELECT key,direction FROM run_summary WHERE run=?", (s,))}
             curves: dict[str, dict] = {}
             for s in slugs:
-                for r in conn.execute("SELECT key,step,value FROM metrics WHERE run=? ORDER BY key, step", (s,)):
-                    curves.setdefault(r["key"], {}).setdefault(s, []).append([r["step"], r["value"]])
+                for key, series in self._series(conn, s, points=points).items():
+                    curves.setdefault(key, {})[s] = series
         configs = {}
         for s in slugs:
             path = self.db.blob_path(runs[s]["config_sha"])
@@ -481,6 +518,25 @@ class Runs:
                                                   "branch", "commit_sha", "category")} for s in slugs],
                 "summary": summary, "directions": directions, "curves": {k: curves[k] for k in shared},
                 "config_diff": diff}
+
+
+def downsample(series: list, most: int) -> list:
+    """About `most` points of a series in step order (at most one and a half times as many): the first and last
+    points, and in each stretch its lowest and highest value and its first point that is not a finite number, so
+    spikes and NaNs stay on the chart. A series that is short enough, or `most` of 0, is returned whole."""
+    if not most or len(series) <= most:
+        return series
+    size = -(-len(series) // max(most // 2, 1))
+    keep = {0, len(series) - 1}
+    for start in range(0, len(series), size):
+        part = range(start, min(start + size, len(series)))
+        finite = [i for i in part if series[i][1] is not None]
+        if finite:
+            keep.update((min(finite, key=lambda i: series[i][1]), max(finite, key=lambda i: series[i][1])))
+        odd = next((i for i in part if series[i][1] is None), None)
+        if odd is not None:
+            keep.add(odd)
+    return [series[i] for i in sorted(keep)]
 
 
 def _parse_config(text_: str):

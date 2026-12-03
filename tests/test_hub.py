@@ -256,6 +256,27 @@ def test_plain_tracking_and_research_rules(site, capsys):
     busy.finish("done")
     assert len([path for path in sent if path.endswith("/metrics")]) <= 3
     assert len(agent.get("/api/runs/busy/metrics")["loss"]) == 300 and agent.get("/api/runs/busy")["status"] == "finished"
+    # a value that is not a finite number is kept and shown where it happened; a later value at that step replaces it
+    np = pytest.importorskip("numpy")
+    busted = hubclient.init("busted", project="detectors", hub=site.hub(agent.token))
+    for step, loss in enumerate([0.9, 0.5, float("nan"), float("inf"), np.float32("nan")]):
+        busted.log({"loss": loss}, step=step)
+    busted.flush()
+    assert agent.get("/api/runs/busted/metrics")["loss"] == [[0, 0.9], [1, 0.5], [2, None, "nan"], [3, None, "inf"], [4, None, "nan"]]
+    agent.post("/api/runs/busted/metrics", {"points": [{"key": "loss", "step": 2, "value": 0.4}, {"key": "loss", "step": 1, "value": None}]})
+    assert agent.get("/api/runs/busted/metrics")["loss"][1:3] == [[1, None, "nan"], [2, 0.4]]
+    assert agent.get("/api/runs/busted")["metric_keys"] == ["loss"]
+    with denied("not finite"):
+        busted.summary({"loss": float("nan")})
+    # a long series is cut down for charts, keeping each stretch's extremes and its NaNs; the download stays whole
+    long = hubclient.init("long", project="detectors", hub=site.hub(agent.token))
+    for step in range(5000):
+        long.log({"loss": 100.0 if step == 3001 else float("nan") if step == 4500 else 1 / (step + 1)}, step=step)
+    long.flush()
+    full, cut = (agent.get("/api/runs/long/metrics", **q)["loss"] for q in ({}, {"points": 200}))
+    assert len(full) == 5000 and len(cut) <= 300 and (cut[0], cut[-1]) == (full[0], full[-1])
+    assert [3001, 100.0] in cut and [4500, None, "nan"] in cut
+    assert len(agent.get("/api/compare", runs="busy,long", points=200)["curves"]["loss"]["long"]) <= 300
     # ... and a read never writes: no commit, so no wait for the write lock and no disk sync
     with site.store.connect() as conn:
         assert conn.execute("PRAGMA synchronous").fetchone()[0] == 1  # NORMAL
@@ -335,6 +356,12 @@ def test_eval_samples_for_every_task_type(site, tmp_path):
     # boxes logged without an image are kept as sent
     assert by["big"]["truth"]["boxes"] == [[0.5, 0.468933, 0.25, 0.234467, "spot"]] and by["big"]["metrics"]["tp"] == 1
     assert by["big"]["pred"]["boxes"][0][4:] == ["spot", 0.9] and by["d1"]["truth"]["boxes"] == [[10, 10, 20, 20, "spot"]]
+    # images are stored with their longest side at 512 px unless a run asks for more; the boxes still line up
+    big = lambda: hub.get("/api/runs/multi/eval/samples", set=val, q="big")["rows"][0]  # noqa: E731
+    stored = lambda: Image.open(site.store.db.blob_path(big()["layers"]["image"])).size  # noqa: E731
+    assert stored() == (512, 341)
+    run.log_eval([{"sample": "big", "image": np.zeros((853, 1280, 3), dtype=np.uint8)}], step=1000, eval_set=val, image_size=1024)
+    assert stored() == (1024, 682) and big()["truth"]["boxes"] == [[0.5, 0.468933, 0.25, 0.234467, "spot"]]
     # any fact is a filter; several values of one fact are OR-ed, different facts AND-ed
     assert [r["sample"] for r in hub.get("/api/runs/multi/eval/samples", set=val, **{"fact.site": "north"})["rows"]] == ["s1", "s2"]
     assert hub.get("/api/runs/multi/eval/samples", set=val, **{"fact.camera": "c12,c9"})["total"] == 2

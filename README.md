@@ -303,6 +303,11 @@ committed, so the hub runs without Node.
 
 ## Changelog
 
+- **2026-12-03** Metrics that are not a finite number are kept and marked: a loss that goes NaN used to be dropped
+  by the client without a word (or refused by the API); the chart now ends the line there, marks those steps in red
+  and names the first. Long runs load quickly: charts ask for about 2,000 points per curve and the hub keeps each
+  stretch's lowest and highest value, so spikes survive (`?points=N` on the metrics and compare APIs). The size of
+  stored eval images is a setting: `image_size=` on `log_eval`, `HUB_IMAGE_SIZE`, or `--image-size`, up to 4096 px.
 - **2026-11-30** A project names what its reviews say. The category buttons, the categories that leave a sample
   out of scoring, what the review's number is called and its range, and the classes that mean "nothing here"
   are project settings: `review.categories`, `review.skip_categories`, `review.value_name`,

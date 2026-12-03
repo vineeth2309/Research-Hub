@@ -5,7 +5,7 @@ import { Chart } from "@/components/Chart";
 import { Checkbox, Slider } from "@/components/ui/controls";
 import { Table, Td, Th } from "@/components/ui/data";
 import { Badge, Button, Card, Empty, Input, Section, Who, statusTone } from "@/components/ui/primitives";
-import { get, type Compare as CompareT, type SharedChart } from "@/lib/api";
+import { CHART_POINTS, get, type Compare as CompareT, type SharedChart } from "@/lib/api";
 import { useHub } from "@/lib/state";
 import { PALETTE, cn, fmt } from "@/lib/utils";
 import { ChartCard } from "./Plots";
@@ -17,7 +17,7 @@ export default function Compare() {
   const [smooth, setSmooth] = React.useState(0);
   const [logy, setLogy] = React.useState(false);
   const [q, setQ] = React.useState("val/");
-  const res = useQuery({ queryKey: ["compare", slugs], enabled: list.length > 1, queryFn: () => get<CompareT>("/api/compare", { runs: slugs }) });
+  const res = useQuery({ queryKey: ["compare", slugs], enabled: list.length > 1, queryFn: () => get<CompareT>("/api/compare", { runs: slugs, points: CHART_POINTS }) });
   const plots = useQuery({ queryKey: ["compare-charts", slugs], enabled: list.length > 1, queryFn: () => get<SharedChart[]>("/api/compare/charts", { runs: slugs }) });
   if (list.length < 2) return <Empty title="Pick two or more runs to compare">Tick runs in the <Link to={hub.href("runs")} className="text-primary">runs table</Link>.</Empty>;
   if (!res.data) return <p className="text-[13px] text-muted-foreground">Loading…</p>;

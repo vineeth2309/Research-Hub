@@ -268,7 +268,8 @@ class Api:
             R("DELETE", "/api/runs/([^/]+)", lambda c: s.delete_run(c.actor, c.m[0], c.q.get("confirm")), "run", "member"),
             R("POST", "/api/runs/([^/]+)/ingest-token", lambda c: {
                 "ingest_token": s.issue_ingest_token(c.actor, c.m[0])}, "run", "member"),
-            R("GET", "/api/runs/([^/]+)/metrics", lambda c: s.metrics(c.m[0], _csv(c.q.get("keys")) or None),
+            R("GET", "/api/runs/([^/]+)/metrics", lambda c: s.metrics(c.m[0], _csv(c.q.get("keys")) or None,
+                                                                         min(_int(c.q, "points", 0), 100_000)),
               "run", "viewer"),
             R("POST", "/api/runs/([^/]+)/metrics", lambda c: {
                 "logged": s.log_metrics(c.actor, c.m[0], c.body.get("points"))}, "run", "member", ingest=True),
@@ -312,7 +313,8 @@ class Api:
               "project", "viewer"),
             R("POST", "/api/eval-sets/review", lambda c: s.review_sample(
                 c.actor, c.project, c.body.get("set"), c.body.get("sample"), c.body), "project", "member"),
-            R("GET", "/api/compare", lambda c: s.compare(_csv(c.q.get("runs"))), "runs", "viewer"),
+            R("GET", "/api/compare", lambda c: s.compare(_csv(c.q.get("runs")), min(_int(c.q, "points", 0), 100_000)),
+              "runs", "viewer"),
             R("GET", "/api/compare/charts", lambda c: s.compare_charts(_csv(c.q.get("runs"))), "runs", "viewer"),
             R("GET", "/api/posts/([^/]+)", lambda c: s.get_post(c.m[0]), "post", "viewer"),
             R("POST", "/api/comments", lambda c: s.comment(

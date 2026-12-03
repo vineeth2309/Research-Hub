@@ -22,6 +22,7 @@ import base64
 import hashlib
 import io
 import json
+import math
 import os
 import re
 import shlex
@@ -41,6 +42,7 @@ DEFAULT_URL = "http://localhost:6230"
 CRED_PATH = Path(os.environ.get("HUB_CREDENTIALS", "~/.config/research_hub/credentials.json")).expanduser()
 SPOOL_DIR = Path(os.environ.get("HUB_SPOOL", "~/.cache/research_hub/spool")).expanduser()
 EVAL_CHUNK = 1000
+IMAGE_SIZE = 512  # longest side of a stored eval image and mask, in pixels; HUB_IMAGE_SIZE or image_size= change it
 FLUSH_POINTS = 500     # metric points buffered before they are sent ...
 FLUSH_SECONDS = 2.0    # ... or this long since the last send, whichever comes first
 UPLOAD_BYTES = 24 * 1024 * 1024
@@ -184,12 +186,11 @@ def git_provenance(config_path: str | Path, allow_unpushed: bool = False) -> dic
 
 # ---------------------------------------------------------------------- the run
 def _scalar(v):
+    """A metric value for JSON: a float, or "nan", "inf", "-inf" for one that is not finite (the hub keeps those)."""
     if hasattr(v, "item"):  # numpy scalars, 0-d tensors
         v = v.item()
-    if isinstance(v, bool):
-        return float(v)
     v = float(v)
-    return v if v == v and abs(v) != float("inf") else None
+    return v if math.isfinite(v) else "nan" if math.isnan(v) else "inf" if v > 0 else "-inf"
 
 
 def _flatten(metrics: dict, prefix="") -> dict:
@@ -198,9 +199,7 @@ def _flatten(metrics: dict, prefix="") -> dict:
         if isinstance(v, dict):
             out.update(_flatten(v, f"{prefix}{k}/"))
         else:
-            s = _scalar(v)
-            if s is not None:
-                out[f"{prefix}{k}"] = s
+            out[f"{prefix}{k}"] = _scalar(v)
     return out
 
 
@@ -364,11 +363,11 @@ class Run:
         self.log_images(path, step=step, caption=caption, kind="file")
 
     def log_eval(self, rows: list[dict], step: int, eval_set: str, epoch: int | None = None, negatives=None,
-                 base_dir=None) -> dict | None:
+                 base_dir=None, image_size: int | None = None) -> dict | None:
         """Per-sample results for one checkpoint; see ``log_eval`` below for the row format."""
         self.flush()
         try:
-            return log_eval(self.hub, self.slug, eval_set, step, rows, epoch, negatives, base_dir)
+            return log_eval(self.hub, self.slug, eval_set, step, rows, epoch, negatives, base_dir, image_size)
         except (urllib.error.URLError, TimeoutError, OSError) as e:
             print(f"[hub] eval upload for step {step} failed ({e}); re-run it when the hub is back", file=sys.stderr)
             return None
@@ -441,11 +440,24 @@ def _pil():
         return None
 
 
-def encode_layer(src, kind: str) -> tuple[bytes, list[int] | None]:
+def _image_side(wanted: int | None = None) -> int:
+    """The longest side eval images are stored at: `wanted`, else $HUB_IMAGE_SIZE, else 512; from 64 to 4096."""
+    value = wanted or os.environ.get("HUB_IMAGE_SIZE") or IMAGE_SIZE
+    try:
+        side = int(value)
+    except ValueError:
+        raise ValueError(f"HUB_IMAGE_SIZE must be a whole number of pixels, got {value!r}") from None
+    if not 64 <= side <= 4096:
+        raise ValueError(f"the image size is the longest side in pixels, from 64 to 4096; got {side}")
+    return side
+
+
+def encode_layer(src, kind: str, side: int = IMAGE_SIZE) -> tuple[bytes, list[int] | None]:
     """Compact encoding for an eval image or layer, with the [width, height] it had before it was shrunk.
 
-    kind 'image': the input image as WebP, max 512 px. 'map': a 0..1 prediction map as 8-bit PNG, max 192 px.
-    'mask': a binary ground-truth mask as 1-bit PNG, max 512 px. 'raw': bytes sent unchanged (audio, files).
+    kind 'image': the input image as WebP, longest side at most `side`. 'mask': a binary ground-truth mask as 1-bit
+    PNG, the same size. 'map': a 0..1 prediction map as 8-bit PNG, at most 3/8 of it (192 px for 512).
+    'raw': bytes sent unchanged (audio, files).
     ``src`` is a path, bytes, or a numpy array (HxW for map/mask, HxWx3 for image; floats in 0..1 or uint8).
     The size is None for bytes sent unchanged.
     """
@@ -470,15 +482,15 @@ def encode_layer(src, kind: str) -> tuple[bytes, list[int] | None]:
     out = io.BytesIO()
     if kind == "image":
         img = img.convert("RGB")
-        img.thumbnail((512, 512))
+        img.thumbnail((side, side))
         img.save(out, "WEBP", quality=80)
     elif kind == "mask":
         img = img.convert("L")
-        img.thumbnail((512, 512), Image.NEAREST)
+        img.thumbnail((side, side), Image.NEAREST)
         img.point(lambda v: 255 if v >= 128 else 0).convert("1").save(out, "PNG", optimize=True)
     else:
         img = img.convert("L")
-        img.thumbnail((192, 192), Image.BILINEAR)
+        img.thumbnail((side * 3 // 8, side * 3 // 8), Image.BILINEAR)
         img.save(out, "PNG", optimize=True)
     return out.getvalue(), size
 
@@ -501,7 +513,7 @@ def upload_blobs(hub: Hub, blobs: dict) -> None:
         hub.post("/api/blobs", {"files": batch})
 
 
-def _collect_layers(row: dict, base_dir, blobs: dict) -> dict:
+def _collect_layers(row: dict, base_dir, blobs: dict, longest: int = IMAGE_SIZE) -> dict:
     """Encode a row's image/audio/masks/heatmaps into ``blobs`` and replace them in the row with blob ids.
 
     The image is stored shrunk, so the row also gets ``size``: the image's own [width, height], which is what
@@ -511,7 +523,7 @@ def _collect_layers(row: dict, base_dir, blobs: dict) -> dict:
             return src
         if isinstance(src, (str, Path)) and base_dir and not Path(src).is_absolute():
             src = Path(base_dir) / src
-        data, size = encode_layer(src, kind)
+        data, size = encode_layer(src, kind, longest)
         if kind == "image" and size:
             row.setdefault("size", size)
         sha = hashlib.sha256(data).hexdigest()
@@ -529,7 +541,7 @@ def _collect_layers(row: dict, base_dir, blobs: dict) -> dict:
 
 
 def log_eval(hub: Hub, slug: str, eval_set: str, step: int, rows: list[dict], epoch: int | None = None,
-             negatives=None, base_dir=None) -> dict:
+             negatives=None, base_dir=None, image_size: int | None = None) -> dict:
     """Log one checkpoint's per-sample results for an eval set.
 
     Row: {"sample": <stable id>, "facts": {"camera": "c2", "site": "north"},  # any keys, every one a filter
@@ -539,16 +551,17 @@ def log_eval(hub: Hub, slug: str, eval_set: str, step: int, rows: list[dict], ep
           "pred": {"class": "dog", "score": 0.9, "value": 3.2, "boxes": [[x,y,w,h,label,score]],
                    "masks": {"object": prob_map}, "heatmaps": {"attention": map}, "text": "…"},
           "error": 1.4, "metrics": {"dice": 0.71}}
-    Boxes are in pixels of the image you pass, whatever size it is stored at.
+    Boxes are in pixels of the image you pass, whatever size it is stored at. Images and masks are stored with their
+    longest side at most `image_size` pixels (default $HUB_IMAGE_SIZE, else 512; up to 4096).
     The hub derives the outcome (correct / missed / false alarm / wrong class / mismatch) from what is present.
     Uploads are content-addressed: an image or mask sent twice costs nothing the second time.
     To remove something logged earlier, send None for that mask, heatmap or fact, and [] for the boxes.
     """
     totals: dict[str, int] = {}
-    logged = 0
+    logged, longest = 0, _image_side(image_size)
     for start in range(0, len(rows), EVAL_CHUNK):
         blobs: dict = {}
-        chunk = [_collect_layers(dict(r), base_dir, blobs) for r in rows[start:start + EVAL_CHUNK]]
+        chunk = [_collect_layers(dict(r), base_dir, blobs, longest) for r in rows[start:start + EVAL_CHUNK]]
         if blobs:
             upload_blobs(hub, blobs)
         result = hub.post(f"/api/runs/{slug}/eval", {"set": eval_set, "step": int(step), "epoch": epoch, "rows": chunk,

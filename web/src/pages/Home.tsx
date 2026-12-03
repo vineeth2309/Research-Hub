@@ -20,7 +20,7 @@ export default function Home() {
     proposals: hub.canModerate ? (await get<Handbook>("/api/handbook").catch(() => null))?.proposals.filter((p) => p.status === "open") ?? [] : [],
   }) });
   const running = (runs.data?.runs ?? []).filter((r) => r.status === "running");
-  const metrics = useQuery({ queryKey: ["home-metrics", running.map((r) => r.slug).join(",")], enabled: running.length > 0, queryFn: () => Promise.all(running.slice(0, 6).map((r) => get<Metrics>(`/api/runs/${encodeURIComponent(r.slug)}/metrics`).catch((): Metrics => ({})))) });
+  const metrics = useQuery({ queryKey: ["home-metrics", running.map((r) => r.slug).join(",")], enabled: running.length > 0, queryFn: () => Promise.all(running.slice(0, 6).map((r) => get<Metrics>(`/api/runs/${encodeURIComponent(r.slug)}/metrics`, { points: 300 }).catch((): Metrics => ({})))) });
   const finished = (runs.data?.runs ?? []).filter((r) => ["finished", "failed", "abandoned"].includes(r.status)).sort((a, b) => (b.ended > a.ended ? 1 : -1)).slice(0, 8);
   const people = Object.values(hub.people);
   // One line per burst of work: consecutive events by the same actor on the same thing collapse into the latest.

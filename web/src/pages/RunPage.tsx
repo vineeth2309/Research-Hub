@@ -2,14 +2,14 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ChevronRight, Download, GitCompare, MessageSquare, Pin, Trash2 } from "lucide-react";
 import * as React from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
-import { Chart } from "@/components/Chart";
+import { Chart, pointText } from "@/components/Chart";
 import { CommentThread } from "@/components/CommentThread";
 import { Checkbox, Segmented, Slider } from "@/components/ui/controls";
 import { Expandable, Facts, Pager, Table, Td, Th } from "@/components/ui/data";
 import { DeleteDialog } from "@/components/ui/form";
 import { toast } from "@/components/ui/overlays";
 import { Badge, Button, Card, CardHeader, Empty, Input, Section, Stat, Tag, Who, statusTone, verdictTone } from "@/components/ui/primitives";
-import { api, get, refHref, type Artifact, type Metrics, type ModelGraphData, type Run } from "@/lib/api";
+import { api, CHART_POINTS, get, refHref, type Artifact, type Metrics, type ModelGraphData, type Run, type Series } from "@/lib/api";
 import { useHub } from "@/lib/state";
 import { ago, cn, duration, fmt, hashColor, pref, setPref, when } from "@/lib/utils";
 import { Plots } from "./Plots";
@@ -27,8 +27,8 @@ export default function RunPage() {
   const qc = useQueryClient();
   const [deleting, setDeleting] = React.useState(false);
   const run = useQuery({ queryKey: ["run", slug], queryFn: () => get<Run>(`/api/runs/${encodeURIComponent(slug)}`) });
-  const metrics = useQuery({ queryKey: ["metrics", slug], queryFn: () => get<Metrics>(`/api/runs/${encodeURIComponent(slug)}/metrics`) });
-  const parent = useQuery({ queryKey: ["metrics", run.data?.parent], enabled: !!run.data?.parent, queryFn: () => get<Metrics>(`/api/runs/${encodeURIComponent(run.data!.parent!)}/metrics`).catch(() => ({})) });
+  const metrics = useQuery({ queryKey: ["metrics", slug], queryFn: () => get<Metrics>(`/api/runs/${encodeURIComponent(slug)}/metrics`, { points: CHART_POINTS }) });
+  const parent = useQuery({ queryKey: ["metrics", run.data?.parent], enabled: !!run.data?.parent, queryFn: () => get<Metrics>(`/api/runs/${encodeURIComponent(run.data!.parent!)}/metrics`, { points: CHART_POINTS }).catch(() => ({})) });
   if (run.error) return <Empty title="Run not found">{(run.error as Error).message}</Empty>;
   if (!run.data) return <p className="text-[13px] text-muted-foreground">Loading…</p>;
   const r = run.data, m = metrics.data ?? {}, pm = parent.data ?? {};
@@ -169,14 +169,14 @@ function Charts({ r, metrics, parent }: { r: Run; metrics: Metrics; parent: Metr
   const [x, setX] = React.useState<"step" | "epoch">("step");
   const [open, setOpen] = React.useState<Record<string, boolean>>({});
   const keys = Object.keys(metrics).sort();
-  const epochOf = metrics.epoch ? new Map(metrics.epoch.map(([s, e]) => [s, e])) : null;
+  const epochOf = metrics.epoch ? new Map(metrics.epoch.flatMap(([s, e]) => (e == null ? [] : [[s, e] as const]))) : null;
   const groups: Record<string, string[]> = {};
   keys.forEach((k) => { const g = AUX(k) ? "system" : k.includes("/") ? k.slice(0, k.lastIndexOf("/") + 1) : "other"; (groups[g] ||= []).push(k); });
   const machine = (g: string) => g.startsWith("system/"); // sampled by hub.init(system=True): x is seconds, not steps
   const rank = (g: string) => (g.startsWith("val") ? 0 : machine(g) ? 3 : g === "system" ? 2 : 1);
   const names = Object.keys(groups).sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
   const canPin = hub.canModerate || (hub.canWrite && hub.me.name === r.owner);
-  const xm = (v: [number, number][]) => (x === "epoch" && epochOf ? v.map(([s, y]) => [epochOf.get(s) ?? nearest(s), y] as [number, number]).filter((d) => d[0] != null) : v);
+  const xm = (v: Series) => (x === "epoch" && epochOf ? v.map(([s, ...rest]) => [epochOf.get(s) ?? nearest(s), ...rest] as Series[number]).filter((d) => d[0] != null) : v);
   const nearest = (s: number) => { let best: number | null = null; for (const k of epochOf!.keys()) if (best == null || Math.abs(k - s) < Math.abs(best - s)) best = k; return best == null ? null : epochOf!.get(best)!; };
   const pin = async (k: string) => { const pinned = r.pinned.includes(k) ? r.pinned.filter((p) => p !== k) : [...r.pinned, k]; try { await api("PATCH", `/api/runs/${encodeURIComponent(r.slug)}`, { pinned }); qc.invalidateQueries({ queryKey: ["run", r.slug] }); toast(pinned.includes(k) ? "Pinned to overview" : "Unpinned"); } catch (e) { toast((e as Error).message); } };
   if (!keys.length) return <Empty title="No metrics logged">Use <code>run.log({"{...}"}, step=…)</code> or <code>hub run metric</code>.</Empty>;
@@ -199,7 +199,7 @@ function Charts({ r, metrics, parent }: { r: Run; metrics: Metrics; parent: Metr
         return (
           <section key={g} className="space-y-3">
             <button className="flex w-full items-center gap-2 rounded-md border bg-card px-3 py-2 text-left hover:bg-muted/50" onClick={() => setOpen({ ...open, [g]: !isOpen })}>
-              <ChevronRight className={cn("h-4 w-4 text-muted-foreground transition-transform", isOpen && "rotate-90")} /><span className="font-mono text-[12.5px] font-semibold">{g}</span><span className="text-[12px] text-muted-foreground">{ks.length} metric{ks.length === 1 ? "" : "s"}{!isOpen && " · " + ks.slice(0, 4).map((k) => `${k.slice(g === "other" || g === "system" ? 0 : g.length)} ${fmt(metrics[k][metrics[k].length - 1][1])}`).join(", ")}</span>
+              <ChevronRight className={cn("h-4 w-4 text-muted-foreground transition-transform", isOpen && "rotate-90")} /><span className="font-mono text-[12.5px] font-semibold">{g}</span><span className="text-[12px] text-muted-foreground">{ks.length} metric{ks.length === 1 ? "" : "s"}{!isOpen && " · " + ks.slice(0, 4).map((k) => `${k.slice(g === "other" || g === "system" ? 0 : g.length)} ${pointText(metrics[k][metrics[k].length - 1])}`).join(", ")}</span>
             </button>
             {isOpen && <div className={cn("grid gap-3", cols === 2 ? "md:grid-cols-2" : cols === 3 ? "md:grid-cols-2 xl:grid-cols-3" : "md:grid-cols-2 xl:grid-cols-4")}>
               {ks.map((k) => <Chart key={k + x} title={k} smoothing={smooth} logy={logy} xLabel={machine(g) ? "seconds" : x} syncKey={"ch:" + r.slug + (machine(g) ? "sys" : x)} series={[{ name: r.slug, data: machine(g) ? metrics[k] : xm(metrics[k]), color: hashColor(r.owner) }, ...(withParent && parent[k] && !machine(g) ? [{ name: "parent", data: xm(parent[k]), color: "#94a3b8", dashed: true }] : [])]}

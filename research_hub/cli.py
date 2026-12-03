@@ -447,7 +447,7 @@ def cmd_run_eval(a, hub):
     path = Path(a.file)
     rows = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
     res = log_eval(hub, a.slug, a.set, a.step, rows, a.epoch, a.negatives.split(",") if a.negatives else None,
-                   base_dir=path.parent)
+                   base_dir=path.parent, image_size=a.image_size)
     print(f"{a.slug}: logged {res['logged']} samples of {res['set']} at step {res['step']}: "
           + ", ".join(f"{k} {v}" for k, v in sorted(res["outcomes"].items())))
 
@@ -811,6 +811,7 @@ def build_parser():
     s.add_argument("--step", type=int, required=True)
     s.add_argument("--epoch", type=int)
     s.add_argument("--negatives", help="classes that mean 'nothing there', comma-separated (default: the project's negatives setting, else negative,background,normal,none,ok,good)")
+    s.add_argument("--image-size", type=int, help="longest side of stored images and masks in pixels (default $HUB_IMAGE_SIZE, else 512)")
     s.set_defaults(fn=cmd_run_eval)
     s = run.add_parser("evals", help="list a run's eval sets and checkpoints")
     s.add_argument("slug")
