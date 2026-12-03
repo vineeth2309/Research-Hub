@@ -262,6 +262,10 @@ Each is a single file that runs on a CPU in seconds to a few minutes.
 | [`06_hf_text_classification.py`](examples/06_hf_text_classification.py) | Hugging Face `Trainer` through `integrations.transformers.HubCallback` |
 | [`07_plots_gallery.py`](examples/07_plots_gallery.py) | every plot type from NumPy, pandas and scikit-learn models |
 
+Each file lists what to `pip install` at its top. On a machine without a GPU, install PyTorch's CPU build first,
+`pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu`: a plain `pip install torch` on
+Linux also fetches about 3 GB of CUDA libraries.
+
 There is also a PyTorch Lightning logger, `research_hub.integrations.lightning.HubLogger`, and one-call logging
 for scikit-learn style estimators, `research_hub.integrations.sklearn.log_classifier`.
 

@@ -1,10 +1,13 @@
 """Ultralytics YOLO on the 8-image coco8 dataset: per-epoch metrics through the integration, then every
 validation image with its true and predicted boxes.
 
-Downloads the yolo11n weights and coco8 on first use. A few minutes on a CPU.
+Downloads the yolo11n weights and coco8 on first use. Under a minute on a CPU.
 
     pip install ultralytics pillow numpy
     python examples/05_yolo_detection.py            # add --device 0 to train on a GPU
+
+On a server or in a container without a display, OpenCV fails to import (libxcb.so.1); swap in its headless build:
+    pip uninstall -y opencv-python && pip install opencv-python-headless
 """
 
 import argparse

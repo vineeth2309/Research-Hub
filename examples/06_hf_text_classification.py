@@ -13,7 +13,7 @@ from transformers import AutoModelForSequenceClassification, AutoTokenizer, Trai
 
 from research_hub.integrations.transformers import HubCallback
 
-MODEL = "prajjwal1/bert-tiny"
+MODEL = "google/bert_uncased_L-2_H-128_A-2"  # the 2-layer BERT from Google's compact models
 LABELS = ["negative", "positive"]
 GOOD = ["great", "wonderful", "excellent", "a joy", "brilliant", "delightful", "superb", "charming"]
 BAD = ["terrible", "boring", "awful", "a mess", "dreadful", "tedious", "clumsy", "forgettable"]

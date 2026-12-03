@@ -15,7 +15,7 @@ services:
     volumes:
       - "${HUB_DATA:-hub-data}:/data"
     environment:
-      HUB_PUBLIC_URL: "${HUB_PUBLIC_URL:-http://localhost:6230}"
+      HUB_PUBLIC_URL: "${HUB_PUBLIC_URL:-http://localhost:${HUB_PORT:-6230}}"
       HUB_TRUST_PROXY: "${HUB_TRUST_PROXY:-}"
       HUB_UPLOAD_GB_PER_DAY: "${HUB_UPLOAD_GB_PER_DAY:-}"
       HUB_MIN_FREE_GB: "${HUB_MIN_FREE_GB:-}"

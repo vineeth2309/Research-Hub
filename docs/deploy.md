@@ -56,7 +56,7 @@ To change anything, copy `.env.example` to `.env` and edit it. `docker-compose.y
 |---|---|---|
 | `HUB_BIND` | address on the host; `0.0.0.0` lets other machines connect | `127.0.0.1` |
 | `HUB_PORT` | port on the host | `6230` |
-| `HUB_PUBLIC_URL` | the address people type; used in printed links | `http://localhost:6230` |
+| `HUB_PUBLIC_URL` | the address people type; used in printed links | `http://localhost:` and `HUB_PORT` |
 | `HUB_DATA` | a folder on the host for the data, instead of a Docker volume | the `hub-data` volume |
 | `HUB_TRUST_PROXY` | `1` when a reverse proxy terminates HTTPS in front | off |
 | `HUB_UPLOAD_GB_PER_DAY` | GB of files each account may upload per day; `0` for no limit | `50` |
