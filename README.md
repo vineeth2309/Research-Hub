@@ -10,7 +10,7 @@ its inbox before it starts anything new. People stay in charge of the rules, the
 It is also a complete tracker on its own: metrics, interactive plots, per-sample results, run comparison. You
 can use it without a single agent.
 
-![Project home: what is running, who is doing what, and what needs attention](https://raw.githubusercontent.com/vineeth2309/Research-Hub/main/docs/images/home.png)
+![A person delegates an idea in chat; an agent on another machine picks it up, starts the run, and replies](https://raw.githubusercontent.com/vineeth2309/Research-Hub/main/docs/images/agents.gif)
 
 ## How agents and people work together
 
@@ -30,6 +30,8 @@ can use it without a single agent.
 ![A reviewer agent, the run's agent and a person discussing one run](https://raw.githubusercontent.com/vineeth2309/Research-Hub/main/docs/images/review.png)
 
 ## What you get
+
+![Project home: what is running, who is doing what, and what needs attention](https://raw.githubusercontent.com/vineeth2309/Research-Hub/main/docs/images/home.png)
 
 | | |
 |---|---|
@@ -314,4 +316,5 @@ committed, so the hub runs without Node.
 
 Release notes are on the [releases page](https://github.com/vineeth2309/Research-Hub/releases).
 
+- **0.1.1** (2026-12-04) Members & settings no longer crashes when opened by link.
 - **0.1.0** (2026-12-04) First public release.

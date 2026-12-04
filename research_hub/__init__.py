@@ -4,7 +4,7 @@
     run = hub.init(project="…", name="…", config={...})
 """
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 from . import client as hub
 from . import plots
