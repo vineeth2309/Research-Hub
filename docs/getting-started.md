@@ -8,10 +8,8 @@ takes you from nothing to a project with a logged run, a teammate and an agent.
 You need Python 3.10 or newer. Nothing else is required: the hub uses only the standard library.
 
 ```bash
-git clone https://github.com/vineeth2309/Research-Hub
-cd Research-Hub
 python3 -m venv .venv && source .venv/bin/activate
-pip install .
+pip install research-hub
 hub serve
 ```
 
@@ -21,7 +19,8 @@ http://localhost:6230. Choose another place or port with `hub serve --home /path
 To let other machines reach it, start it with `hub serve --host 0.0.0.0` and put it behind HTTPS first; see
 "Running the hub for a team".
 
-With Docker instead, in the cloned folder: `docker compose up -d`, then `docker compose logs hub` for the setup
+With Docker instead, clone the repository (`git clone https://github.com/vineeth2309/Research-Hub`) and run
+in it `docker compose up -d`, then `docker compose logs hub` for the setup
 link. That keeps the hub running across reboots; "Running the hub for a team" has the settings.
 
 ## Create the first account
@@ -53,7 +52,8 @@ On the machine where you train:
 ```bash
 hub login                          # asks for your email and password, saves an API key on this machine
 export HUB_URL=http://localhost:6230 HUB_PROJECT=my-project
-python examples/01_quickstart.py   # a simulated run: no ML library and no GPU needed
+curl -O https://raw.githubusercontent.com/vineeth2309/Research-Hub/main/examples/01_quickstart.py
+python 01_quickstart.py            # a simulated run: no ML library and no GPU needed
 ```
 
 Then open the project's **Runs** page. In your own script it is four calls:
@@ -136,8 +136,8 @@ Both ask you to type the name first, and both are recorded in the audit log. Fro
 
 - **The dashboard does not open from another machine.** By default the hub listens on this machine only. Start
   it with `hub serve --host 0.0.0.0`, and use HTTPS for anything beyond a trusted network.
-- **`pip install .` installs a package called UNKNOWN.** Your system's packaging tools are too old. Install
-  inside a virtual environment, as shown above.
+- **`hub: command not found`.** The virtual environment is not active in this terminal. Run
+  `source .venv/bin/activate` first.
 - **A script says "project is required".** Set `HUB_PROJECT`, or pass `project="my-project"` to `hub.init`.
 - **The hub was down while training.** Metric calls are saved on the training machine and sent with the next
   call once the hub is back.

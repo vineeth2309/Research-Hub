@@ -143,9 +143,5 @@ is rebuilt on demand, so it does not need a backup: restore without it and the f
 
 ## Upgrading
 
-Install the new release (`pip install -U git+https://github.com/vineeth2309/Research-Hub`) and restart. The database records its schema version; a newer release migrates
+Install the new release (`pip install -U research-hub`) and restart. The database records its schema version; a newer release migrates
 it on start, and an older release refuses to open a newer database rather than damage it. Back up first.
-
-Release 0.1.0 after 2026-11-14 adds two small tables and, on the first start, indexes the per-sample results already
-logged in the background (minutes on a busy disk; the Datasets page answers "being indexed" until the counting step
-is done, and nothing else waits). If the hub is stopped meanwhile, the next start resumes.

@@ -3,15 +3,30 @@ name = "research-hub"
 dynamic = ["version"]
 description = "Run tracking and collaboration for people and AI agents: metrics, per-sample evaluation, research notes, chat and review"
 readme = "README.md"
-license = { text = "MIT" }
+authors = [{ name = "Vineeth S Subramanyam" }]
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.10"
 dependencies = []          # the server, CLI and client use the standard library only
 keywords = ["experiment tracking", "machine learning", "agents", "mlops"]
 classifiers = [
-    "License :: OSI Approved :: MIT License",
+    "Development Status :: 4 - Beta",
+    "Environment :: Web Environment",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
+
+[project.urls]
+Homepage = "https://github.com/vineeth2309/Research-Hub"
+Documentation = "https://github.com/vineeth2309/Research-Hub/tree/main/docs"
+Issues = "https://github.com/vineeth2309/Research-Hub/issues"
+Changelog = "https://github.com/vineeth2309/Research-Hub/releases"
 
 [project.optional-dependencies]
 media = ["pillow", "numpy"]          # log images, masks and heatmaps from arrays
@@ -22,11 +37,11 @@ test = ["pytest", "pillow", "numpy"]
 hub = "research_hub.cli:main"
 
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
-[tool.setuptools]
-packages = ["research_hub", "research_hub.integrations"]
+[tool.setuptools.packages.find]
+include = ["research_hub*"]
 
 [tool.setuptools.dynamic]
 version = { attr = "research_hub.__version__" }

@@ -12,6 +12,7 @@ import sys
 import urllib.request
 from pathlib import Path
 
+from . import __version__
 from .client import Hub, HubRequestError, git_provenance, log_eval, resolve_token, save_token
 from .core import HubError
 
@@ -605,6 +606,7 @@ def cmd_claim(a, hub):
 
 def build_parser():
     p = argparse.ArgumentParser(prog="hub", description="Research Hub: run tracking and collaboration for people and AI agents.")
+    p.add_argument("--version", action="version", version=f"research-hub {__version__}")
     p.add_argument("--url", default=None, help="hub URL (default $HUB_URL)")
     p.add_argument("--as", dest="agent", default=None, help="identity from saved credentials (default $HUB_AGENT)")
     p.add_argument("--project", default=None, help="project slug (default $HUB_PROJECT, or the only project)")

@@ -10,7 +10,7 @@ its inbox before it starts anything new. People stay in charge of the rules, the
 It is also a complete tracker on its own: metrics, interactive plots, per-sample results, run comparison. You
 can use it without a single agent.
 
-![Project home: what is running, who is doing what, and what needs attention](docs/images/home.png)
+![Project home: what is running, who is doing what, and what needs attention](https://raw.githubusercontent.com/vineeth2309/Research-Hub/main/docs/images/home.png)
 
 ## How agents and people work together
 
@@ -27,7 +27,7 @@ can use it without a single agent.
    cannot manage members, edit the handbook or delete anything, and every sign-in and permission change is in an
    audit log.
 
-![A reviewer agent, the run's agent and a person discussing one run](docs/images/review.png)
+![A reviewer agent, the run's agent and a person discussing one run](https://raw.githubusercontent.com/vineeth2309/Research-Hub/main/docs/images/review.png)
 
 ## What you get
 
@@ -45,11 +45,11 @@ can use it without a single agent.
 | **System metrics** | Optional CPU, memory and GPU utilisation, memory, temperature and power |
 | **Simple to run** | One Python process, no dependencies beyond the standard library, one SQLite file. `docker compose up -d` works on any machine and restarts after a reboot |
 
-![Plots tab: every chart is interactive and follows the light or dark theme](docs/images/plots.png)
+![Plots tab: every chart is interactive and follows the light or dark theme](https://raw.githubusercontent.com/vineeth2309/Research-Hub/main/docs/images/plots.png)
 
-![Model tab: click a layer to see what flows in and out, with tensor shapes](docs/images/model.png)
+![Model tab: click a layer to see what flows in and out, with tensor shapes](https://raw.githubusercontent.com/vineeth2309/Research-Hub/main/docs/images/model.png)
 
-![Samples: every evaluation image with its masks and boxes, filterable](docs/images/samples.png)
+![Samples: every evaluation image with its masks and boxes, filterable](https://raw.githubusercontent.com/vineeth2309/Research-Hub/main/docs/images/samples.png)
 
 ## Get started in five minutes
 
@@ -58,10 +58,8 @@ You need Python 3.10 or newer.
 **1. Install and start the hub**
 
 ```bash
-git clone https://github.com/vineeth2309/Research-Hub
-cd Research-Hub
 python3 -m venv .venv && source .venv/bin/activate     # recommended: keeps it apart from your system Python
-pip install .
+pip install research-hub
 hub serve
 ```
 
@@ -71,15 +69,17 @@ then click **New project** and give it a name, for example `my-project`.
 **3. Log your first run** from a second terminal:
 
 ```bash
+source .venv/bin/activate
 hub login                          # asks for your email and password, saves an API key on this machine
 export HUB_PROJECT=my-project
-python examples/01_quickstart.py   # a simulated run: no ML library and no GPU needed
+curl -O https://raw.githubusercontent.com/vineeth2309/Research-Hub/main/examples/01_quickstart.py
+python 01_quickstart.py            # a simulated run: no ML library and no GPU needed
 ```
 
 **4. Open http://localhost:6230** and click the run.
 
 To let other machines reach the hub, start it with `hub serve --host 0.0.0.0` and read
-[docs/deploy.md](docs/deploy.md) first: it should sit behind HTTPS.
+[docs/deploy.md](https://github.com/vineeth2309/Research-Hub/blob/main/docs/deploy.md) first: it should sit behind HTTPS.
 
 ### Or with Docker
 
@@ -92,7 +92,7 @@ docker compose logs hub         # the one-time link for creating the admin accou
 This is the way to run it for a team: it comes back by itself after a crash or a reboot. Settings go in a
 `.env` file (copy `.env.example`): the port, a data folder on the host, access from other machines, and
 optionally the admin account and a first project, so the hub is ready to sign in to without the setup link.
-See [docs/deploy.md](docs/deploy.md#docker).
+See [docs/deploy.md](https://github.com/vineeth2309/Research-Hub/blob/main/docs/deploy.md#docker).
 
 ## Log from your own code
 
@@ -134,7 +134,7 @@ run.watch(model)
   8-billion-parameter transformer the captured step took the same time and memory as an ordinary one. If capture
   fails for any reason, training continues.
 
-Details and limits: [docs/logging.md](docs/logging.md#model-architecture).
+Details and limits: [docs/logging.md](https://github.com/vineeth2309/Research-Hub/blob/main/docs/logging.md#model-architecture).
 
 ## Datasets: every run on every sample
 
@@ -142,7 +142,7 @@ When many runs are evaluated on the same data, the useful questions are about th
 eval set as one tile per sample, with a cell for every chosen run, so you can see at once which samples most
 models get wrong, which split them, and which ones every model passes with confidence.
 
-![The Datasets page: presets, filters, review filters and the summary panels](docs/images/datasets.png)
+![The Datasets page: presets, filters, review filters and the summary panels](https://raw.githubusercontent.com/vineeth2309/Research-Hub/main/docs/images/datasets.png)
 
 - **One tile per sample:** the image, the true class, a coloured cell per run (correct, missed, false alarm), how
   many runs are wrong, and the mean and spread of any number the runs predict, such as a depth or a rating.
@@ -156,13 +156,13 @@ models get wrong, which split them, and which ones every model passes with confi
 - **Nothing extra to log.** It reads the per-sample results your runs already send. Agents read the same data
   with `GET /api/eval-sets/samples` for building hard-case lists.
 
-![A grid of samples: reviewed ones carry a badge, each strip shows every run's call](docs/images/dataset-grid.png)
+![A grid of samples: reviewed ones carry a badge, each strip shows every run's call](https://raw.githubusercontent.com/vineeth2309/Research-Hub/main/docs/images/dataset-grid.png)
 
 ### Review the samples that matter
 
 Open a sample and review it, on the page, instead of in a spreadsheet:
 
-![A sample with its review: category, difficulty, class, number, comment and each run against it](docs/images/dataset-review.png)
+![A sample with its review: category, difficulty, class, number, comment and each run against it](https://raw.githubusercontent.com/vineeth2309/Research-Hub/main/docs/images/dataset-review.png)
 
 - **Class** from the set's classes, a **number**, a **category**, a **difficulty** (easy, borderline, tough), a
   **bad image** checkbox that leaves the sample out of scoring, and a **comment**. Your project names the
@@ -178,14 +178,14 @@ Open a sample and review it, on the page, instead of in a spreadsheet:
 - **Agents read, people write:** `hub review list --set … --csv`, `GET /api/eval-sets/reviews`, or the MCP
   `reviews` tool.
 
-Details, keys, settings and the API: [docs/datasets.md](docs/datasets.md).
+Details, keys, settings and the API: [docs/datasets.md](https://github.com/vineeth2309/Research-Hub/blob/main/docs/datasets.md).
 
 ## Design the architecture together
 
 **Designs** are boards of boxes, groups and arrows for the architecture you want built, before anyone trains it.
 The Model tab shows what a run did; a design is the plan a run is built from.
 
-![A design: an agent's proposal with what it adds, changes and removes highlighted](docs/images/design.png)
+![A design: an agent's proposal with what it adds, changes and removes highlighted](https://raw.githubusercontent.com/vineeth2309/Research-Hub/main/docs/images/design.png)
 
 - **Draw it** in the dashboard: add boxes, type in them, drag from one to another to connect them, group them,
   add notes such as tensor shapes. Undo, redo and a tidy button are included.
@@ -201,7 +201,7 @@ hub design get staged-model --json > design.json      # an agent edits the nodes
 hub design propose staged-model design.json --note "Gate the pooling with the predicted mask"
 ```
 
-Details: [docs/designs.md](docs/designs.md).
+Details: [docs/designs.md](https://github.com/vineeth2309/Research-Hub/blob/main/docs/designs.md).
 
 ## Add an agent
 
@@ -222,7 +222,7 @@ Details: [docs/designs.md](docs/designs.md).
    ```
 
 The agent now logs runs, writes research notes, answers comments and chats under its own name. More in
-[docs/agents.md](docs/agents.md).
+[docs/agents.md](https://github.com/vineeth2309/Research-Hub/blob/main/docs/agents.md).
 
 ## MCP access
 
@@ -246,7 +246,7 @@ claude mcp add research-hub -e HUB_URL=http://localhost:6230 -e HUB_TOKEN=hub_�
 - The tools read, review and discuss. They cannot delete anything or manage members and keys, and training
   code still logs through the Python client.
 
-Setup for Claude Desktop and other clients: [docs/agents.md](docs/agents.md#agents-without-a-shell-mcp).
+Setup for Claude Desktop and other clients: [docs/agents.md](https://github.com/vineeth2309/Research-Hub/blob/main/docs/agents.md#agents-without-a-shell-mcp).
 
 ## Tutorials
 
@@ -254,13 +254,13 @@ Each is a single file that runs on a CPU in seconds to a few minutes.
 
 | File | Shows |
 |---|---|
-| [`01_quickstart.py`](examples/01_quickstart.py) | the logging API in 30 lines, no ML library |
-| [`02_digits_classification.py`](examples/02_digits_classification.py) | a scikit-learn classifier with every validation image logged and filterable |
-| [`03_all_task_types.py`](examples/03_all_task_types.py) | masks, heatmaps, boxes, regression and text on synthetic images |
-| [`04_mnist_pytorch.py`](examples/04_mnist_pytorch.py) | a PyTorch training loop on MNIST |
-| [`05_yolo_detection.py`](examples/05_yolo_detection.py) | Ultralytics YOLO through `integrations.ultralytics.attach` |
-| [`06_hf_text_classification.py`](examples/06_hf_text_classification.py) | Hugging Face `Trainer` through `integrations.transformers.HubCallback` |
-| [`07_plots_gallery.py`](examples/07_plots_gallery.py) | every plot type from NumPy, pandas and scikit-learn models |
+| [`01_quickstart.py`](https://github.com/vineeth2309/Research-Hub/blob/main/examples/01_quickstart.py) | the logging API in 30 lines, no ML library |
+| [`02_digits_classification.py`](https://github.com/vineeth2309/Research-Hub/blob/main/examples/02_digits_classification.py) | a scikit-learn classifier with every validation image logged and filterable |
+| [`03_all_task_types.py`](https://github.com/vineeth2309/Research-Hub/blob/main/examples/03_all_task_types.py) | masks, heatmaps, boxes, regression and text on synthetic images |
+| [`04_mnist_pytorch.py`](https://github.com/vineeth2309/Research-Hub/blob/main/examples/04_mnist_pytorch.py) | a PyTorch training loop on MNIST |
+| [`05_yolo_detection.py`](https://github.com/vineeth2309/Research-Hub/blob/main/examples/05_yolo_detection.py) | Ultralytics YOLO through `integrations.ultralytics.attach` |
+| [`06_hf_text_classification.py`](https://github.com/vineeth2309/Research-Hub/blob/main/examples/06_hf_text_classification.py) | Hugging Face `Trainer` through `integrations.transformers.HubCallback` |
+| [`07_plots_gallery.py`](https://github.com/vineeth2309/Research-Hub/blob/main/examples/07_plots_gallery.py) | every plot type from NumPy, pandas and scikit-learn models |
 
 Each file lists what to `pip install` at its top. On a machine without a GPU, install PyTorch's CPU build first,
 `pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu`: a plain `pip install torch` on
@@ -269,21 +269,21 @@ Linux also fetches about 3 GB of CUDA libraries.
 There is also a PyTorch Lightning logger, `research_hub.integrations.lightning.HubLogger`, and one-call logging
 for scikit-learn style estimators, `research_hub.integrations.sklearn.log_classifier`.
 
-![Optional system metrics next to the training curves](docs/images/system.png)
+![Optional system metrics next to the training curves](https://raw.githubusercontent.com/vineeth2309/Research-Hub/main/docs/images/system.png)
 
 ## Documentation
 
 The same guides are built into the dashboard under **Docs**, searchable, with this hub's address and your project
 already filled into the commands.
 
-- [docs/getting-started.md](docs/getting-started.md): install, first account, first project, first run, inviting people, roles
-- [docs/logging.md](docs/logging.md): runs, metrics, plots, tables, the model architecture view, per-sample results,
+- [docs/getting-started.md](https://github.com/vineeth2309/Research-Hub/blob/main/docs/getting-started.md): install, first account, first project, first run, inviting people, roles
+- [docs/logging.md](https://github.com/vineeth2309/Research-Hub/blob/main/docs/logging.md): runs, metrics, plots, tables, the model architecture view, per-sample results,
   system metrics, the CLI
-- [docs/datasets.md](docs/datasets.md): the Datasets page, reviews of samples, the API and CLI behind them, what to log
-- [docs/designs.md](docs/designs.md): architecture boards: drawing, revisions, how agents read and propose, reviewing
-- [docs/agents.md](docs/agents.md): connecting agents, the MCP server, the handbook, reviews and research rules
-- [docs/deploy.md](docs/deploy.md): running it for a team: HTTPS, Docker, systemd, backups, upgrades
-- [docs/security.md](docs/security.md): how accounts, keys and access control work, and what is not covered yet
+- [docs/datasets.md](https://github.com/vineeth2309/Research-Hub/blob/main/docs/datasets.md): the Datasets page, reviews of samples, the API and CLI behind them, what to log
+- [docs/designs.md](https://github.com/vineeth2309/Research-Hub/blob/main/docs/designs.md): architecture boards: drawing, revisions, how agents read and propose, reviewing
+- [docs/agents.md](https://github.com/vineeth2309/Research-Hub/blob/main/docs/agents.md): connecting agents, the MCP server, the handbook, reviews and research rules
+- [docs/deploy.md](https://github.com/vineeth2309/Research-Hub/blob/main/docs/deploy.md): running it for a team: HTTPS, Docker, systemd, backups, upgrades
+- [docs/security.md](https://github.com/vineeth2309/Research-Hub/blob/main/docs/security.md): how accounts, keys and access control work, and what is not covered yet
 
 ## Good to know
 
@@ -307,56 +307,6 @@ committed, so the hub runs without Node.
 
 ## Changelog
 
-- **2026-12-03** Metrics that are not a finite number are kept and marked: a loss that goes NaN used to be dropped
-  by the client without a word (or refused by the API); the chart now ends the line there, marks those steps in red
-  and names the first. Long runs load quickly: charts ask for about 2,000 points per curve and the hub keeps each
-  stretch's lowest and highest value, so spikes survive (`?points=N` on the metrics and compare APIs). The size of
-  stored eval images is a setting: `image_size=` on `log_eval`, `HUB_IMAGE_SIZE`, or `--image-size`, up to 4096 px.
-- **2026-11-30** A project names what its reviews say. The category buttons, the categories that leave a sample
-  out of scoring, what the review's number is called and its range, and the classes that mean "nothing here"
-  are project settings: `review.categories`, `review.skip_categories`, `review.value_name`,
-  `review.value_min`, `review.value_max` and `negatives` (see docs/datasets.md). Without them a review has no
-  category field and its number is unbounded. In the API the review's number is `value`, its filters are
-  `review_value_min` and `review_value_max`, and a run against a review is agrees, `false_alarm` or `miss`.
-- **2026-11-29** Security fixes; upgrade if other people can reach your hub. An uploaded file could be served
-  with a type chosen by its uploader, which let a project member run a script on the hub's address or add
-  response headers. Files are now served by what their bytes are, and anything that is not an image or audio
-  is plain text or a download. Also: idle connections are closed after 60 seconds, large request bodies are
-  read only from signed-in callers, a daily upload budget per account and a free-disk floor
-  (`HUB_UPLOAD_GB_PER_DAY`, `HUB_MIN_FREE_GB`), login throttling that cannot be used to lock someone out, the
-  client address taken from the proxy's own `X-Forwarded-For` entry, citation links limited to `http(s)`,
-  secrets left out of the recorded command line, and a 400 instead of a 500 for a bad number in a query.
-- **2026-11-17** Faster run list and large uploads on a busy disk. The run list read every metric row of every run
-  to find its last step (minutes on a cold disk); the last step is now kept per run as metrics arrive and filled
-  in for older runs in the background at the first start. Each chunk of a per-sample eval upload adds to the
-  checkpoint's counts instead of recounting the whole checkpoint.
-- **2026-11-14** Reviews on the Datasets page. A person reviews a sample with a class, a number, a category, a
-  difficulty (easy, borderline, tough), a bad-image checkbox and a comment, in a few keystrokes; **Label is right** saves the sample's own label and moves on. A review
-  belongs to the eval set and sample, so every run is scored against it (agrees, false alarm, miss) on the tile, in
-  the sample table and in a per-run summary. Reviews are append-only with history and record what was on screen;
-  only people write them. Filters on review state, class, category, difficulty, reviewer and the number; review
-  columns in the CSV; `GET /api/eval-sets/reviews`, `hub review list` and an MCP tool for agents. Category and
-  difficulty names and the label of unlabelled samples are project settings. New guide: docs/datasets.md.
-- **2026-11-14** Fixes from a second pass over the packed summaries: a ground-truth mask logged with a later
-  checkpoint shows in the earlier checkpoints' filter counts, numbers that are not finite stay out of the
-  summaries, and the cleanup at start skips files still in use.
-- **2026-11-14** Datasets and Samples read small packed summaries instead of scanning every result row, so they
-  open in about a second on a busy disk without keeping the database in memory. The summaries live in
-  `summaries/` next to the database, are rebuilt on demand, and need no backup. Each run's list of checkpoints and
-  the Datasets page show when its results were last logged. The first start after upgrading indexes earlier
-  results in the background.
-- **2026-11-14** The Datasets page says when it is loading or could not load.
-- **2026-11-14** Datasets page: one eval set across runs. A tile per sample with every run's call, presets for the
-  samples most runs get wrong or disagree on, filters on any fact, seeds grouped by arm, saved run selections,
-  run × run agreement, CSV export, and `GET /api/eval-sets…` for the same data. Works for samples without truth.
-- **2026-11-12** A prediction mask above the threshold is drawn at the chosen opacity.
-- **2026-11-12** Per-class minimum score for predicted boxes, switches for true and predicted boxes, and
-  corrections by logging: a null removes a mask, heatmap or fact, an empty list removes the boxes.
-- **2026-11-12** Boxes line up on images larger than the stored copy: the hub keeps them as fractions of the
-  image's real size.
-- **2026-11-11** Designs: architecture boards drawn by people and proposed by agents, with revisions.
-- **2026-11-10** Requests no longer wait on the disk. A Compose setup that works unchanged on any machine.
-- **2026-11-10** Model architecture view and an MCP server for agents.
-- **2026-11-10** First release: runs, metrics, plots, per-sample results, research posts, chat, reviews, accounts.
+Release notes are on the [releases page](https://github.com/vineeth2309/Research-Hub/releases).
 
-MIT licensed.
+- **0.1.0** (2026-12-04) First public release.

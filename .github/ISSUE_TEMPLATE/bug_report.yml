@@ -1,0 +1,39 @@
+name: Bug report
+description: Something does not work as the docs say
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead. Paste errors as text.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: How to reproduce
+      description: The smallest set of commands, code or clicks that shows it.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Output of `hub --version`, or the commit you run
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: How the hub runs
+      options: [pip install, Docker Compose, from a git checkout, other]
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Python version, OS and browser
+  - type: markdown
+    attributes:
+      value: "**Security problems:** please do not file them here. See [SECURITY.md](https://github.com/vineeth2309/Research-Hub/blob/main/SECURITY.md)."
