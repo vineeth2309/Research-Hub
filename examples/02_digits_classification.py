@@ -5,8 +5,11 @@ validation image: the image, the true and predicted class, the confidence and tw
 dashboard, open the run's Samples tab to browse mistakes, filter them, and step one image through the epochs.
 
     pip install scikit-learn pillow numpy
-    python examples/02_digits_classification.py
+    python examples/02_digits_classification.py            # --seed 1 for a second run to compare with
 """
+
+import argparse
+import time
 
 import numpy as np
 from sklearn.datasets import load_digits
@@ -20,14 +23,18 @@ EPOCHS = 12
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("--seed", type=int, default=0, help="initial weights; the data split stays the same")
+    seed = parser.parse_args().seed
     digits = load_digits()
     idx = np.arange(len(digits.target))
     train, val = train_test_split(idx, test_size=0.25, random_state=0, stratify=digits.target)
     x = digits.data / 16.0
-    config = {"model": "MLP", "hidden": [64], "lr": 0.02, "epochs": EPOCHS, "seed": 0}
-    run = hub.init(title="Digits: MLP baseline", config=config, dataset="sklearn_digits@1.0",
+    config = {"model": "MLP", "hidden": [64], "lr": 0.02, "epochs": EPOCHS, "seed": seed}
+    run = hub.init(f"digits-mlp-s{seed}-{time.strftime('%Y%m%d-%H%M%S')}",  # <arm>-s<seed>: grouped as one arm
+                   title=f"Digits: MLP, seed {seed}", config=config, dataset="sklearn_digits@1.0",
                    pinned=["val/accuracy", "val/macro_f1", "train/loss"])
-    model = MLPClassifier(hidden_layer_sizes=config["hidden"], learning_rate_init=config["lr"], random_state=0)
+    model = MLPClassifier(hidden_layer_sizes=config["hidden"], learning_rate_init=config["lr"], random_state=seed)
     classes = np.unique(digits.target)
     for epoch in range(EPOCHS):
         model.partial_fit(x[train], digits.target[train], classes=classes)

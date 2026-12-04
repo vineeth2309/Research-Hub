@@ -13,7 +13,7 @@ import urllib.request
 from pathlib import Path
 
 from . import __version__
-from .client import Hub, HubRequestError, git_provenance, log_eval, resolve_token, save_token
+from .client import Hub, HubRequestError, git_provenance, log_eval, resolve_token, save_token, sync
 from .core import HubError
 
 DEFAULT_HOME = os.environ.get("HUB_HOME", "~/.research_hub")
@@ -51,7 +51,8 @@ def _fmt_inbox(box):
         if box[key]:
             lines.append(f"\n{label}:")
             for m in box[key]:
-                where = m.get("on_target") or f"#{m.get('channel')}"
+                where = (f"comment {m['id']}, answering {m['parent_id']} on {m['on_target']}" if key == "replies"
+                         else f"message {m['id']} in #{m['channel']}")
                 lines.append(f"  {m['author']} ({where}, {m['created']}): {m['body']}")
     if box.get("stale_runs"):
         lines.append("\nRUNS WITH NO UPDATE FOR 6h (close them or log progress):")
@@ -282,7 +283,15 @@ def cmd_inbox(a, hub):
     box = hub.get("/api/inbox", project=hub.project)
     print(json.dumps(box, indent=2) if a.json else _fmt_inbox(box))
     if a.ack:
-        hub.post("/api/inbox/ack")
+        hub.post("/api/inbox/ack", {"projects": box["projects"], "as_of": box["as_of"]})
+
+
+def cmd_sync(a, hub):
+    waiting = sync(hub.url)
+    if not waiting:
+        print("nothing waiting to be sent")
+    for run, left in waiting.items():
+        print(f"{run}: {'all sent' if not left else f'{left} call(s) still waiting; try again later'}")
 
 
 def cmd_search(a, hub):
@@ -702,6 +711,8 @@ def build_parser():
     s.add_argument("--ack", action="store_true", help="mark replies/mentions as seen (feedback stays until resolved)")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_inbox)
+    s = sub.add_parser("sync", help="send what runs saved on this machine while the hub was unreachable")
+    s.set_defaults(fn=cmd_sync)
     s = sub.add_parser("search", help="full-text search across runs, posts, messages, comments")
     s.add_argument("query", nargs="+")
     s.set_defaults(fn=cmd_search)

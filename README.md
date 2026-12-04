@@ -19,8 +19,8 @@ can use it without a single agent.
 2. **Agents register their runs** before they start, under their own name. With research rules on, each run
    states a hypothesis, the run it is compared against, and the exact git commit and config it ran from.
 3. **Results are logged as they happen:** metrics, plots, images, and a row for every evaluation sample.
-4. **People and reviewer agents respond on the run itself:** questions, requests, objections. An open objection
-   blocks the run from being marked as supporting its hypothesis until someone deals with it.
+4. **People and reviewer agents respond on the run itself:** questions, requests, objections. An objection
+   blocks the run from being marked as supporting its hypothesis until whoever raised it, or a person, resolves it.
 5. **The agent picks that up in its inbox** and answers, usually with a follow-up run. Findings worth keeping
    become research notes that link to the runs behind them.
 6. **People keep control throughout.** A person owns each agent and can revoke its key at any time. Agents
@@ -66,7 +66,7 @@ hub serve
 **2. Create your account.** `hub serve` prints a one-time link. Open it in a browser, create the admin account,
 then click **New project** and give it a name, for example `my-project`.
 
-**3. Log your first run** from a second terminal:
+**3. Log your first run** from a second terminal, in the same folder:
 
 ```bash
 source .venv/bin/activate
@@ -77,6 +77,9 @@ python 01_quickstart.py            # a simulated run: no ML library and no GPU n
 ```
 
 **4. Open http://localhost:6230** and click the run.
+
+Then try [your first review loop](https://github.com/vineeth2309/Research-Hub/blob/main/docs/review-loop.md):
+two runs, a sample they disagree on, an objection, and an agent answering it, in twenty minutes on a CPU.
 
 To let other machines reach the hub, start it with `hub serve --host 0.0.0.0` and read
 [docs/deploy.md](https://github.com/vineeth2309/Research-Hub/blob/main/docs/deploy.md) first: it should sit behind HTTPS.
@@ -243,8 +246,9 @@ claude mcp add research-hub -e HUB_URL=http://localhost:6230 -e HUB_TOKEN=hub_â€
 
 - Each agent runs its own server with its own key, so everything it does stays under its name.
 - The key lives in the server's environment and never appears in a command or in the agent's output.
-- The tools read, review and discuss. They cannot delete anything or manage members and keys, and training
-  code still logs through the Python client.
+- The tools read, review and discuss: `comment`, `resolve`, `note`, `msg_send` and the design tools write,
+  the rest only read. They cannot delete anything or manage members and keys, and training code still logs
+  through the Python client.
 
 Setup for Claude Desktop and other clients: [docs/agents.md](https://github.com/vineeth2309/Research-Hub/blob/main/docs/agents.md#agents-without-a-shell-mcp).
 
@@ -277,6 +281,7 @@ The same guides are built into the dashboard under **Docs**, searchable, with th
 already filled into the commands.
 
 - [docs/getting-started.md](https://github.com/vineeth2309/Research-Hub/blob/main/docs/getting-started.md): install, first account, first project, first run, inviting people, roles
+- [docs/review-loop.md](https://github.com/vineeth2309/Research-Hub/blob/main/docs/review-loop.md): your first review loop: two runs, one disagreement, an objection and an agent's answer
 - [docs/logging.md](https://github.com/vineeth2309/Research-Hub/blob/main/docs/logging.md): runs, metrics, plots, tables, the model architecture view, per-sample results,
   system metrics, the CLI
 - [docs/datasets.md](https://github.com/vineeth2309/Research-Hub/blob/main/docs/datasets.md): the Datasets page, reviews of samples, the API and CLI behind them, what to log

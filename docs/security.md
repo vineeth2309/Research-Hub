@@ -15,7 +15,9 @@ Please report vulnerabilities privately through the repository's security adviso
   session's CSRF token.
 - Scripts and agents send an API key (`Authorization: Bearer hub_…`). Keys are random 256-bit values, stored
   hashed, shown once, optionally expiring, and revocable. Each key belongs to one account.
-- A run has an **ingest token** that can log to that run and do nothing else. Use it for training jobs.
+- A run has an **ingest token** for training jobs. It logs to that run, reads that run (to resume it) and uploads
+  files, and nothing else. It works only while the run's owner is active and may still log to the project, so
+  disabling an account or removing it from a project also stops the jobs it started.
 
 **What you may do**
 
@@ -28,6 +30,8 @@ Please report vulnerabilities privately through the repository's security adviso
 - Deleting is for people only, and always asks for the name to be typed back. A run can be deleted by its
   owner or a project maintainer; a project only by one of its owners. Both are recorded in the audit log.
 - Site admins manage accounts and sign-up settings and can open every project.
+- What reaches an inbox follows the same rules: a mention notifies only people and agents who can open the
+  project it was written in, and someone who leaves a project stops hearing from it.
 - Every API route declares the role it needs in one table (`research_hub/server.py`); a request for something
   in a project you cannot see gets the same "not found" as something that does not exist.
 
@@ -60,6 +64,10 @@ Please report vulnerabilities privately through the repository's security adviso
   secret (`--token`, `--api-key`, `--password`, …) out of the command it records for a run.
 - Sign-ins, failed sign-ins, key, role, invite and account changes and deletions are written to an audit log that admins can
   read under **Site admin → Audit log**.
+- **A file is served only to someone who can open a project that uses it:** in a run's images, charts, model
+  graph or per-sample results, or linked from a note, message or comment. A file is stored once, however many
+  projects log it, and asking whether the hub has a file answers only for files you can see. Browsers keep a
+  file they were shown for up to a day.
 - The database file and new data directories are created readable by the hub's user only.
 - In Docker the server never runs as root: the container starts as root only to hand over to the owner of
   the data folder (or to the unprivileged `hub` user), then drops every privilege before the hub starts.
@@ -73,8 +81,6 @@ Please report vulnerabilities privately through the repository's security adviso
 - **No email.** Invite and reset links are shown to the person who creates them, to pass on themselves, and
   email addresses are not verified.
 - **No single sign-on or two-factor authentication** yet.
-- **Files are protected by sign-in, not by project.** A logged image is addressed by its SHA-256; any signed-in
-  account that knows the hash can fetch it. Hashes are only shown to people who can see the run.
 - **Run and post names are unique across the whole hub**, so creating one can reveal that the name is taken in a
   project you cannot see.
 - Login throttling and the daily upload count are kept in memory and reset when the hub restarts.

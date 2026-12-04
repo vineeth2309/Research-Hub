@@ -468,62 +468,80 @@ class Core:
 
     # ------------------------------------------------------------------- inbox
     def inbox(self, actor, project=None) -> dict:
+        """What waits for the actor, from the projects it can open now: a removed member stops hearing from a project.
+        Each project keeps its own "seen" time, so acknowledging one project's inbox leaves the others unread."""
         name = actor["name"]
+        as_of = now()
         with self.connect() as conn:
             me = self._participant(conn, name)
-            seen_rev = json.loads(me["handbook_seen"])
+            seen_rev, seen_at = json.loads(me["handbook_seen"]), json.loads(me["inbox_seen"])
+            projects = {r[0] for r in conn.execute("SELECT slug FROM projects")
+                        if (not project or r[0] == project) and self._role(conn, actor, r[0])}
+
+            def visible(rows_, project_of=lambda r: r["project"]):
+                return [{**r, "project": p} for r in rows_ if (p := project_of(r)) in projects]
+
+            def unseen(rows_, project_of=lambda r: r["project"], when="created"):
+                return [r for r in visible(rows_, project_of) if r[when] > seen_at.get(r["project"], "")]
+
+            def of_target(key):
+                return lambda r: self._project_of(conn, r[key])
+
             owned = ("SELECT 'run:'||slug FROM runs WHERE owner=:n UNION SELECT 'post:'||slug FROM posts WHERE owner=:n "
                      "UNION SELECT 'artifact:'||a.id FROM artifacts a JOIN runs r ON r.slug=a.run WHERE r.owner=:n "
                      "UNION SELECT 'message:'||id FROM messages WHERE author=:n "
                      "UNION SELECT 'design:'||slug FROM designs WHERE owner=:n")
-            feedback = rows(conn.execute(
+            feedback = visible(rows(conn.execute(
                 f"SELECT c.*, p.kind AS author_kind FROM comments c LEFT JOIN participants p ON p.name=c.author "
-                f"WHERE c.parent_id IS NULL AND c.status='open' AND c.author!=:n AND c.target IN ({owned}) "
-                "ORDER BY (p.kind='human') DESC, c.id", {"n": name}))
-            replies = rows(conn.execute(
+                f"WHERE c.parent_id IS NULL AND c.status='open' AND c.author!=:n AND (c.target IN ({owned}) OR "
+                "EXISTS (SELECT 1 FROM runs r WHERE r.owner=:n AND substr(c.target, 1, length(r.slug) + 8)='sample:'||r.slug||'/')) "
+                "ORDER BY (p.kind='human') DESC, c.id", {"n": name})), of_target("target"))
+            replies = unseen(rows(conn.execute(
                 "SELECT r.*, c.target AS on_target FROM comments r JOIN comments c ON c.id=r.parent_id "
-                "WHERE c.author=:n AND r.author!=:n AND r.created>:seen ORDER BY r.id", {"n": name, "seen": me["inbox_seen_at"]}))
-            mentions = rows(conn.execute(
-                "SELECT m.* FROM messages m JOIN mentions x ON x.message_id=m.id WHERE x.participant=:n "
-                "AND m.created>:seen ORDER BY m.id", {"n": name, "seen": me["inbox_seen_at"]}))
-            thread_replies = rows(conn.execute(
+                "WHERE c.author=:n AND r.author!=:n ORDER BY r.id", {"n": name})), of_target("on_target"))
+            mentions = unseen(rows(conn.execute(
+                "SELECT m.* FROM messages m JOIN mentions x ON x.message_id=m.id WHERE x.participant=? ORDER BY m.id",
+                (name,))))
+            thread_replies = unseen(rows(conn.execute(
                 "SELECT m.* FROM messages m JOIN messages root ON root.id=m.parent_id WHERE root.author=:n "
-                "AND m.author!=:n AND m.created>:seen ORDER BY m.id", {"n": name, "seen": me["inbox_seen_at"]}))
-            mine = [r[0] for r in conn.execute("SELECT slug FROM projects") if self._role(conn, actor, r[0])]
-            projects = [p for p in mine if not project or p == project]
+                "AND m.author!=:n ORDER BY m.id", {"n": name})))
             handbooks = []
-            for p in projects:
+            for p in sorted(projects):
                 hb = conn.execute("SELECT project, rev, author, note, created FROM handbook WHERE project=? "
                                   "ORDER BY rev DESC LIMIT 1", (p,)).fetchone()
                 if hb and hb["rev"] > seen_rev.get(p, 0):
                     handbooks.append({**dict(hb), "seen": seen_rev.get(p, 0),
                                       "action": f"run `hub handbook --project {p}` and follow the new revision"})
-            proposals = []
+            proposals, design_proposals = [], []
             if actor.get("kind") == "human":
-                proposals = [p for p in rows(conn.execute(
-                    "SELECT id, project, base_rev, author, note, created FROM handbook_proposals WHERE status='open'"))
-                    if p["project"] in projects and rank(self._role(conn, actor, p["project"])) >= rank("maintainer")]
-            seen = {"n": name, "seen": me["inbox_seen_at"]}
-            designs = [d for d in rows(conn.execute(
+                proposals = [p for p in visible(rows(conn.execute(
+                    "SELECT id, project, base_rev, author, note, created FROM handbook_proposals WHERE status='open'")))
+                    if rank(self._role(conn, actor, p["project"])) >= rank("maintainer")]
+                design_proposals = [p for p in visible(rows(conn.execute(
+                    "SELECT id, design, project, base_rev, author, note, created FROM design_proposals WHERE status='open'")))
+                    if rank(self._role(conn, actor, p["project"])) >= rank("member")]
+            designs = unseen(rows(conn.execute(
                 "SELECT d.slug, d.project, d.title, d.rev, r.author, r.note, r.created FROM designs d JOIN design_revisions r "
-                "ON r.design=d.slug AND r.rev=d.rev WHERE r.author!=:n AND r.created>:seen ORDER BY r.created", seen))
-                if d["project"] in projects]
-            design_proposals = []
-            if actor.get("kind") == "human":
-                design_proposals = [p for p in rows(conn.execute(
-                    "SELECT id, design, project, base_rev, author, note, created FROM design_proposals WHERE status='open'"))
-                    if p["project"] in projects and rank(self._role(conn, actor, p["project"])) >= rank("member")]
-            decisions = rows(conn.execute(
-                "SELECT id, design, project, status, decided_by, note FROM design_proposals WHERE author=:n "
-                "AND status!='open' AND decided>:seen ORDER BY id", seen))
-            stale = rows(conn.execute(
+                "ON r.design=d.slug AND r.rev=d.rev WHERE r.author!=? ORDER BY r.created", (name,))))
+            decisions = unseen(rows(conn.execute(
+                "SELECT id, design, project, status, decided_by, note, decided FROM design_proposals WHERE author=? "
+                "AND status!='open' ORDER BY id", (name,))), when="decided")
+            stale = visible(rows(conn.execute(
                 "SELECT slug, project, status, updated FROM runs WHERE owner=? AND status='running' AND updated<?",
-                (name, (datetime.now(timezone.utc) - timedelta(hours=6)).isoformat(timespec="seconds"))))
-            return {"participant": name, "handbooks": handbooks, "feedback": feedback, "replies": replies,
-                    "mentions": mentions, "thread_replies": thread_replies, "handbook_proposals": proposals,
-                    "designs": designs, "design_proposals": design_proposals, "design_decisions": decisions,
-                    "stale_runs": stale}
+                (name, (datetime.now(timezone.utc) - timedelta(hours=6)).isoformat(timespec="seconds")))))
+            return {"participant": name, "as_of": as_of, "projects": sorted(projects), "handbooks": handbooks,
+                    "feedback": feedback, "replies": replies, "mentions": mentions, "thread_replies": thread_replies,
+                    "handbook_proposals": proposals, "designs": designs, "design_proposals": design_proposals,
+                    "design_decisions": decisions, "stale_runs": stale}
 
-    def ack_inbox(self, actor) -> None:
+    def ack_inbox(self, actor, projects, as_of) -> None:
+        """Mark replies, mentions and decisions up to ``as_of`` (when the inbox was read) as seen, in these projects
+        only, so nothing that arrived after the read is skipped. Open feedback stays until it is resolved."""
+        if not isinstance(projects, list) or not isinstance(as_of, str) or len(as_of) > 40:
+            raise HubError("send the projects and as_of of the inbox you read")
         with self.connect(write=True) as conn:
-            conn.execute("UPDATE participants SET inbox_seen_at=? WHERE name=?", (now(), actor["name"]))
+            seen = json.loads(self._participant(conn, actor["name"])["inbox_seen"])
+            for p in projects:
+                if isinstance(p, str) and self._role(conn, actor, p) and as_of > seen.get(p, ""):
+                    seen[p] = as_of
+            conn.execute("UPDATE participants SET inbox_seen=? WHERE name=?", (json.dumps(seen), actor["name"]))

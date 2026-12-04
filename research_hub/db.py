@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import sqlite3
+import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -17,7 +19,7 @@ CREATE TABLE IF NOT EXISTS participants(name TEXT PRIMARY KEY, kind TEXT NOT NUL
     display TEXT NOT NULL DEFAULT '', email TEXT UNIQUE, password_hash TEXT NOT NULL DEFAULT '',
     admin INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'active', owner TEXT NOT NULL DEFAULT '',
     model TEXT NOT NULL DEFAULT '', focus TEXT NOT NULL DEFAULT '', created TEXT NOT NULL,
-    last_seen TEXT NOT NULL DEFAULT '', inbox_seen_at TEXT NOT NULL DEFAULT '', handbook_seen TEXT NOT NULL DEFAULT '{}');
+    last_seen TEXT NOT NULL DEFAULT '', inbox_seen TEXT NOT NULL DEFAULT '{}', handbook_seen TEXT NOT NULL DEFAULT '{}');
 CREATE TABLE IF NOT EXISTS memberships(project TEXT NOT NULL, participant TEXT NOT NULL, role TEXT NOT NULL,
     added_by TEXT NOT NULL, created TEXT NOT NULL, PRIMARY KEY(project, participant)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS memberships_participant ON memberships(participant);
@@ -66,6 +68,7 @@ CREATE TABLE IF NOT EXISTS artifacts(id INTEGER PRIMARY KEY, run TEXT NOT NULL, 
     caption TEXT NOT NULL DEFAULT '', blob_sha TEXT NOT NULL, mime TEXT NOT NULL, author TEXT NOT NULL,
     created TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS artifacts_run ON artifacts(run, step);
+CREATE INDEX IF NOT EXISTS artifacts_blob ON artifacts(blob_sha);
 CREATE TABLE IF NOT EXISTS charts(run TEXT NOT NULL, name TEXT NOT NULL, step INTEGER NOT NULL, kind TEXT NOT NULL,
     title TEXT NOT NULL DEFAULT '', blob_sha TEXT NOT NULL, n_rows INTEGER NOT NULL, created TEXT NOT NULL,
     PRIMARY KEY(run, name, step)) WITHOUT ROWID;
@@ -127,6 +130,7 @@ CREATE INDEX IF NOT EXISTS eval_results_class ON eval_results(run, set_id, step,
 CREATE TABLE IF NOT EXISTS eval_layers(run TEXT NOT NULL, set_id INTEGER NOT NULL, step INTEGER NOT NULL,
     item INTEGER NOT NULL, layer TEXT NOT NULL, blob_sha TEXT NOT NULL, kind TEXT NOT NULL,
     PRIMARY KEY(run, set_id, item, step, layer)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS eval_layers_blob ON eval_layers(blob_sha);  -- who may see a file
 -- lists of runs (the Datasets page, run pickers) are answered from this index alone, not from the wide run rows
 CREATE INDEX IF NOT EXISTS runs_listing ON runs(project, slug, title, owner, category, status, verdict);
 -- one row per run, eval set and checkpoint: what the Datasets page and the run's eval list read without touching
@@ -149,8 +153,13 @@ CREATE TABLE IF NOT EXISTS eval_set_versions(set_id INTEGER PRIMARY KEY, version
 MIGRATIONS: list[tuple[int, str]] = [
     # 2: eval_columns and eval_set_versions (created by SCHEMA); earlier results are indexed in the background
     (2, "INSERT OR REPLACE INTO meta VALUES('eval_index', 'pending');"),
+    # 3: the inbox keeps a "seen" time per project instead of one for the whole site
+    (3, "ALTER TABLE participants ADD COLUMN inbox_seen TEXT NOT NULL DEFAULT '{}';"
+        "UPDATE participants SET inbox_seen=(SELECT json_group_object(m.project, participants.inbox_seen_at) "
+        "FROM memberships m WHERE m.participant=participants.name) WHERE inbox_seen_at!='';"
+        "ALTER TABLE participants DROP COLUMN inbox_seen_at;"),
 ]
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 MAX_BLOB = 25 * 1024 * 1024
 SHA = re.compile(r"[0-9a-f]{64}")
@@ -167,6 +176,11 @@ class Database:
         with self.connect() as conn:
             conn.execute("PRAGMA journal_mode=WAL")
             fresh = not conn.execute("SELECT 1 FROM sqlite_master WHERE name='meta'").fetchone()
+            if not fresh:  # refuse a newer database before writing anything to it
+                current = int(conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0])
+                if current > SCHEMA_VERSION:
+                    raise RuntimeError(f"database is at schema {current}, newer than this release ({SCHEMA_VERSION}); "
+                                       "upgrade the hub")
             conn.executescript(f"BEGIN;{SCHEMA}COMMIT;")  # one transaction: one disk sync, not one per table
             if fresh:
                 conn.execute("INSERT INTO meta VALUES('schema_version', ?)", (str(SCHEMA_VERSION),))
@@ -176,8 +190,6 @@ class Database:
     @staticmethod
     def _migrate(conn):
         current = int(conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0])
-        if current > SCHEMA_VERSION:
-            raise RuntimeError(f"database is at schema {current}, newer than this release ({SCHEMA_VERSION}); upgrade the hub")
         for version, sql in MIGRATIONS:
             if version > current:
                 conn.executescript(sql)
@@ -208,9 +220,14 @@ class Database:
         path = self.blobs / sha[:2] / sha
         if not path.exists():
             path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_suffix(".tmp")
-            tmp.write_bytes(data)
-            tmp.replace(path)
+            fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".upload-")  # one per writer: identical uploads can race
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    f.write(data)
+                os.replace(tmp, path)
+            except BaseException:
+                os.unlink(tmp)
+                raise
         return sha
 
     def has_blob(self, sha: str) -> bool:

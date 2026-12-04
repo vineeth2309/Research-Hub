@@ -176,9 +176,15 @@ class Social:
             owner = self._owner_of(conn, c["target"])
             if actor["name"] not in (owner, c["author"]) and actor.get("kind") != "human":
                 raise Forbidden("only the comment author, the target owner or a human changes its status")
-            if (c["author_kind"] == "human" and actor.get("kind") != "human" and status == "resolved"
-                    and not (resolution_ref and REF.fullmatch(resolution_ref))):
+            human = actor.get("kind") == "human"
+            if status == "resolved" and c["kind"] == "objection" and not human and actor["name"] != c["author"]:
+                raise Forbidden("an objection is resolved by the one who raised it or by a person; answer it and "
+                                "they will see the answer")
+            if c["author_kind"] == "human" and not human and status == "resolved" and not resolution_ref:
                 raise HubError("resolving a human's comment needs resolution_ref: the comment, run or post that answers it")
+            if resolution_ref and (not REF.fullmatch(resolution_ref)
+                                   or self._project_of(conn, resolution_ref) != self._project_of(conn, c["target"])):
+                raise HubError(f"resolution_ref {resolution_ref!r} is not something in this project")
             conn.execute("UPDATE comments SET status=?, resolution_ref=?, updated=? WHERE id=?",
                          (status, resolution_ref or "", now(), int(comment_id)))
             self._event(conn, actor["name"], "comment.status", c["target"], f"#{comment_id} {status}",
@@ -214,8 +220,9 @@ class Social:
                 raise NotFound(f"message {parent_id} is not in #{channel}")
             cur = conn.execute("INSERT INTO messages(project,channel,parent_id,author,body,created) VALUES(?,?,?,?,?,?)",
                                (project, channel, parent_id, actor["name"], body, now()))
-            names = {m for m in MENTION.findall(body)
-                     if conn.execute("SELECT 1 FROM participants WHERE name=?", (m,)).fetchone()}
+            names = {m for m in MENTION.findall(body)  # only people and agents who can read this project hear of it
+                     if (who := conn.execute("SELECT name, kind, admin FROM participants WHERE name=? AND status='active'",
+                                             (m,)).fetchone()) and self._role(conn, dict(who), project)}
             for m in names:
                 conn.execute("INSERT OR IGNORE INTO mentions VALUES(?,?)", (cur.lastrowid, m))
             self._index(conn, f"message:{cur.lastrowid}", project, "message", f"#{channel} {actor['name']}", body)

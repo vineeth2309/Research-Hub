@@ -173,12 +173,13 @@ class Runs:
                     choice(verdict, VERDICTS, "verdict")
                 if verdict in ("supports", "refutes"):
                     blocking = conn.execute(
-                        "SELECT id, author FROM comments WHERE target=? AND kind='objection' AND status='open' "
-                        "AND parent_id IS NULL", (f"run:{run_slug}",)).fetchall()
+                        "SELECT id, author FROM comments WHERE (target=:run OR substr(target, 1, length(:samples))="
+                        ":samples) AND kind='objection' AND status!='resolved' AND parent_id IS NULL",  # run or sample
+                        {"run": f"run:{run_slug}", "samples": f"sample:{run_slug}/"}).fetchall()
                     if blocking:
                         ids = ", ".join(f"#{b['id']} by {b['author']}" for b in blocking)
-                        raise Conflict(f"open objections block a {verdict} verdict: {ids}. Answer them and mark them "
-                                       "acknowledged/resolved, or use 'inconclusive'")
+                        raise Conflict(f"unresolved objections block a {verdict} verdict: {ids}. Answer them; the "
+                                       "objector or a person resolves them. Or use 'inconclusive'")
                 changes["verdict"] = verdict
             if "status" in data:
                 status = choice(data["status"], STATUSES, "status")
@@ -264,7 +265,7 @@ class Runs:
         "nan", "inf", "-inf", or as null for NaN) is kept too, so a loss that blows up shows where it did."""
         if not isinstance(points, list) or not points:
             raise HubError("points must be a non-empty list of {key, step, value}")
-        finite, odd, ts = [], [], now()
+        latest, ts = {}, now()  # one value per key and step: the last one sent wins, finite or not
         for p in points:
             try:
                 key, step = str(p["key"]), int(p["step"])
@@ -273,10 +274,10 @@ class Runs:
                 raise HubError(f"bad metric point {p!r}; need key, integer step, numeric value") from None
             if not METRIC_KEY.fullmatch(key):
                 raise HubError(f"metric key {key!r} must use letters, digits, _ . / -")
-            if math.isfinite(value):
-                finite.append((run_slug, key, step, value, ts))
-            else:
-                odd.append((run_slug, key, step, "nan" if math.isnan(value) else "inf" if value > 0 else "-inf", ts))
+            latest[(key, step)] = value
+        finite = [(run_slug, k, s, v, ts) for (k, s), v in latest.items() if math.isfinite(v)]
+        odd = [(run_slug, k, s, "nan" if math.isnan(v) else "inf" if v > 0 else "-inf", ts)
+               for (k, s), v in latest.items() if not math.isfinite(v)]
         with self.connect(write=True) as conn:
             self._writable(conn, actor, run_slug)
             conn.executemany("INSERT OR REPLACE INTO metrics VALUES(?,?,?,?,?)", finite)

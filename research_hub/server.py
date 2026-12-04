@@ -168,9 +168,10 @@ class Api:
             R("POST", "/api/auth/logout", self._logout, "user"),
             R("GET", "/api/projects", lambda c: s.projects(c.actor), "user"),
             R("GET", "/api/inbox", lambda c: s.inbox(c.actor, c.q.get("project")), "user"),
-            R("POST", "/api/inbox/ack", lambda c: s.ack_inbox(c.actor) or {"ok": True}, "user"),
+            R("POST", "/api/inbox/ack",
+              lambda c: s.ack_inbox(c.actor, c.body.get("projects"), c.body.get("as_of")) or {"ok": True}, "user"),
             R("POST", "/api/blobs", lambda c: self._upload(c) or {"shas": s.put_blobs(c.body.get("files"))}, "any"),
-            R("POST", "/api/blobs/missing", lambda c: {"missing": s.missing_blobs(c.body.get("shas"))}, "any"),
+            R("POST", "/api/blobs/missing", lambda c: {"missing": s.missing_blobs(c.actor, c.body.get("shas"))}, "any"),
             # ---- a signed-in person: their own account, keys and agents
             R("POST", "/api/projects", lambda c: s.create_project(
                 c.actor, c.body.get("slug"), c.body.get("title"), c.body.get("description", ""), c.body.get("settings"),
@@ -465,6 +466,8 @@ class Api:
                 raise Forbidden("missing or wrong X-Hub-CSRF header; reload the page")
             c = Call(self, actor, [urllib.parse.unquote(g) for g in match.groups()], query, body, headers, ip, session)
             self.authorize(c, scope, role, ingest_ok)
+            if actor and actor.get("renewed"):
+                c.cookies.append(self._cookie(session, SESSION_DAYS * 86400))
             return fn(c), c.cookies
         raise NotFound(f"no route for {method} {path}")
 
@@ -503,7 +506,13 @@ def make_handler(api: Api, trust_proxy: bool = False):
             try:
                 if method == "GET" and not url.path.startswith("/api/"):
                     return self._static(url.path)
-                length = int(self.headers.get("Content-Length") or 0)
+                try:
+                    length = int(self.headers.get("Content-Length") or 0)
+                except ValueError:
+                    length = -1
+                if length < 0:
+                    self.close_connection = True
+                    raise HubError("bad Content-Length")
                 if length > MAX_BODY:
                     self.close_connection = True  # the body is not read, so the connection cannot be reused
                     raise HubError("request body too large")
@@ -540,12 +549,12 @@ def make_handler(api: Api, trust_proxy: bool = False):
             return self._send(200, raw=file.read_bytes(), ctype=STATIC[file.suffix], cache=cache)
 
         def _blob(self, sha):
-            """Logged images, masks and files. Any signed-in account may fetch one by its sha-256 id."""
+            """Logged images, masks and files, by sha-256 id, for those who can open a project that uses them."""
             actor, _ = api.identify(self.headers, self._ip())
             if actor is None:
                 raise Unauthorized("sign in to view this file")
             blob = api.store.db.blob_path(sha)
-            if not blob:
+            if not blob or not api.store.blob_visible(actor, sha):
                 raise NotFound("blob not found")
             data = blob.read_bytes()
             mime = sniff_mime(data[:16])  # from the bytes themselves, never from what the uploader called it
@@ -558,7 +567,7 @@ def make_handler(api: Api, trust_proxy: bool = False):
                     mime = "application/octet-stream"
             headers = BLOB_HEADERS if mime != "application/octet-stream" else {
                 **BLOB_HEADERS, "Content-Disposition": f'attachment; filename="{blob.name[:16]}"'}
-            return self._send(200, raw=data, ctype=mime, cache="private, max-age=31536000, immutable", headers=headers)
+            return self._send(200, raw=data, ctype=mime, cache="private, max-age=86400", headers=headers)
 
         def do_GET(self):
             self._handle("GET")

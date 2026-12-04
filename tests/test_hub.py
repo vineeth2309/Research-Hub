@@ -305,9 +305,24 @@ def test_plain_tracking_and_research_rules(site, capsys):
     with denied("only agent-a"):
         other.patch("/api/runs/dino-k8", {"summary": "mine now"})
     obj = other.post("/api/comments", {"target": "run:dino-k8", "kind": "objection", "body": "k changed vs parent"})
-    with denied("open objections"):
+    with denied("unresolved objections"):
         agent.patch("/api/runs/dino-k8", {"status": "finished", "verdict": "supports", "conclusion": "ok"})
-    agent.patch(f"/api/comments/{obj['id']}", {"status": "acknowledged"})
+    agent.patch(f"/api/comments/{obj['id']}", {"status": "acknowledged"})  # acknowledging is not answering
+    with denied("unresolved objections"):
+        agent.patch("/api/runs/dino-k8", {"status": "finished", "verdict": "supports", "conclusion": "ok"})
+    answer = agent.post("/api/comments", {"target": "run:dino-k8", "kind": "response", "parent_id": obj["id"],
+                                          "body": "k is the only change; see the config diff"})
+    with denied("raised it or by a person"):  # the run's agent cannot clear an objection to its own run
+        agent.patch(f"/api/comments/{obj['id']}", {"status": "resolved", "resolution_ref": f"comment:{answer['id']}"})
+    with denied("not something in this project"):
+        other.patch(f"/api/comments/{obj['id']}", {"status": "resolved", "resolution_ref": "run:yolo-n"})
+    other.patch(f"/api/comments/{obj['id']}", {"status": "resolved", "resolution_ref": f"comment:{answer['id']}"})
+    on_sample = other.post("/api/comments", {"target": "sample:dino-k8/shapes@1.0:test/img-7", "kind": "objection",
+                                             "body": "this one is mislabelled"})  # an objection to one of its samples
+    assert [f["id"] for f in agent.get("/api/inbox")["feedback"]] == [on_sample["id"]]
+    with denied("unresolved objections"):
+        agent.patch("/api/runs/dino-k8", {"status": "finished", "verdict": "supports", "conclusion": "ok"})
+    other.patch(f"/api/comments/{on_sample['id']}", {"status": "resolved"})
     agent.patch("/api/runs/dino-k8", {"status": "finished", "verdict": "supports", "conclusion": "AUROC +0.022"})
     assert agent.get("/api/runs", project="research")["runs"][0]["verdict"] == "supports"
     cmp = agent.get("/api/compare", runs="yolo-n,dino-k8")
@@ -1024,3 +1039,81 @@ def test_projects_handbook_feedback_and_chat(site, capsys):
     assert {e["project"] for e in a.get("/api/events")} == {"research"}
     assert cli(["--as", "agent-a", "--project", "research", "inbox"]) == 0
     assert "@MENTIONS" in capsys.readouterr().out
+
+
+def test_private_projects_and_leaving_a_team(site, monkeypatch):
+    site.ada.post("/api/projects", {"slug": "secret", "title": "Secret"})
+    scout = site.agent("scout", projects=("research",))
+    pal = site.agent("pal", projects=("research", "secret"), project="secret")
+
+    # a mention reaches only those who can read the project it was written in
+    site.hub(pal.token, "secret").post("/api/channels/general/messages", {"body": "@scout the new split is out"})
+    assert scout.get("/api/inbox")["mentions"] == []
+    for project in ("research", "secret"):
+        site.hub(site.ada.token, project).post("/api/channels/general/messages", {"body": f"@pal news in {project}"})
+    box = pal.get("/api/inbox", project="research")
+    assert [m["project"] for m in box["mentions"]] == ["research"] and box["projects"] == ["research"]
+    pal.post("/api/inbox/ack", {"projects": box["projects"], "as_of": box["as_of"]})
+    assert [m["project"] for m in pal.get("/api/inbox")["mentions"]] == ["secret"]  # the other project stays unread
+
+    # files go only to those who can open a project that uses them
+    job = hubclient.init("secret-run", project="secret", hub=site.hub(pal.token, "secret"))
+    sha = pal.post("/api/runs/secret-run/artifacts", {"name": "a.png", "data": base64.b64encode(png()).decode(),
+                                                      "kind": "image"})["blob_sha"]
+    assert pal.blob(sha)[1] == "image/png" and site.ada.blob(sha)[1] == "image/png"
+    with denied("404"):
+        scout.blob(sha)
+    assert scout.post("/api/blobs/missing", {"shas": [sha]})["missing"] == [sha]  # cannot probe what others logged
+    site.ada.post("/api/comments", {"target": "run:secret-run", "kind": "question", "body": "which split?"})
+    assert [f["project"] for f in pal.get("/api/inbox")["feedback"]] == ["secret"]
+
+    # leaving a project ends its inbox, its files and its run tokens; disabling an agent ends every token
+    ingest = site.hub(job.ingest_token)
+    ingest.post("/api/runs/secret-run/metrics", {"points": [{"key": "loss", "step": 1, "value": 0.5}]})
+    site.hub(site.ada.token, "secret").delete("/api/members/pal")
+    box = pal.get("/api/inbox")
+    assert box["projects"] == ["research"] and box["feedback"] == [] and box["mentions"] == []
+    with denied("404"):
+        pal.blob(sha)
+    with denied("can no longer log to secret"):
+        ingest.post("/api/runs/secret-run/metrics", {"points": [{"key": "loss", "step": 2, "value": 0.4}]})
+    kept = site.hub(pal.token, "research").post("/api/runs", {"slug": "kept-run", "title": "kept", **STRICT})
+    site.ada.patch("/api/agents/pal", {"status": "disabled"})
+    for token in (pal.token, kept["ingest_token"]):
+        with denied("not active"):
+            site.hub(token).get("/api/whoami")
+
+
+def test_training_through_a_hub_outage(site, monkeypatch, capsys):
+    agent = site.agent("trainer", projects=("detectors",), project="detectors")
+    job = hubclient.init("through-outage", project="detectors", hub=site.hub(agent.token, "detectors"))
+    nan_then_fixed = [{"key": "loss", "step": 4, "value": None}, {"key": "loss", "step": 4, "value": 0.5}]
+    agent.post("/api/runs/through-outage/metrics", {"points": nan_then_fixed})  # the last value of a batch wins
+    monkeypatch.setattr(hubclient.time, "sleep", lambda s: None)
+    real, down = job.hub.request, [True]
+
+    def restarting(*args, **kwargs):
+        if down[0]:
+            raise hubclient.HubRequestError(503, "the hub is restarting")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(job.hub, "request", restarting)
+    job.log({"loss": float("nan")}, step=5)
+    job.summary({"val/accuracy": 0.9})
+    job.finish("diverged after step 4")
+    saved = job.spool.read_text().splitlines()
+    assert [json.loads(s)["method"] for s in saved] == ["POST", "POST", "PATCH"]  # nothing lost, in order
+    assert agent.get("/api/runs/through-outage")["status"] == "running"
+
+    # what was saved goes back only to the hub and project it was meant for
+    elsewhere = hubclient.Hub("http://127.0.0.1:9", agent.token, project="detectors")
+    assert hubclient._spool_dir(elsewhere) != job.spool.parent and hubclient.sync(elsewhere.url) == {}
+
+    job._at_exit()  # the program ends while the hub is still away: it says what waits and how to send it
+    assert "hub sync" in capsys.readouterr().err
+    down[0] = False
+    assert cli(["sync"]) == 0 and "through-outage: all sent" in capsys.readouterr().out
+    assert not job.spool.exists() and hubclient.sync(site.url) == {}
+    run = agent.get("/api/runs/through-outage")
+    assert run["status"] == "finished" and run["conclusion"] == "diverged after step 4"
+    assert agent.get("/api/runs/through-outage/metrics")["loss"] == [[4, 0.5], [5, None, "nan"]]

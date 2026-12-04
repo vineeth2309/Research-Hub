@@ -35,7 +35,7 @@ you see when a run blew up instead of a curve that stops for no reason. Over the
 `"inf"` or `"-inf"` (or `null` for NaN, which is what JavaScript sends); it comes back as `[step, null, "nan"]`.
 
 Long runs stay quick: the charts ask for about 2,000 points per curve and the hub keeps each stretch's lowest and
-highest value, so spikes and NaNs are never thinned away. `GET /api/runs/<run>/metrics` returns every point, or
+highest value, so spikes and NaNs are never thinned away (a stretch with several NaN steps marks its first). `GET /api/runs/<run>/metrics` returns every point, or
 about `?points=N` of them; the **JSON** button on the Metrics tab downloads them all.
 
 If the hub is unreachable, metric and note calls
@@ -202,7 +202,8 @@ run.log_eval([row, ...], step=1000, epoch=2, eval_set="pets@2.0:val", negatives=
 - Images are stored as WebP with their longest side at 512 px, ground-truth masks as 1-bit PNG at the same size,
   and prediction maps as 8-bit PNG at 3/8 of it (192 px). For fine detail, raise it per call with
   `run.log_eval(..., image_size=1024)`, for every call with `HUB_IMAGE_SIZE=1024`, or with `--image-size` on
-  `hub run eval`; anything from 64 to 4096. Images already logged keep their size until logged again. Uploads are
+  `hub run eval`; anything from 64 to 4096. Images already logged keep their size until logged again. A larger side costs storage: a 1024 px image
+  takes about four times the space of a 512 px one. Uploads are
   content-addressed: an image sent again costs nothing.
 - Logging the same sample at a later step adds a checkpoint to its timeline. Logging it again at the same step
   overwrites only the fields you send.

@@ -229,13 +229,13 @@ export default function Datasets() {
     <div className="space-y-4">
       <PageHeader title="Datasets" description="One tile per sample of an eval set, with what every chosen run made of it. Each run is read at its last logged checkpoint." actions={<><Button size="sm" onClick={() => { setPanels(!panels); setPref("datasets.summary", !panels); }}>{panels ? "Hide summary" : "Show summary"}</Button><Button size="sm" disabled={!ready} onClick={exportCsv}><Download className="h-3.5 w-3.5" />Export CSV</Button></>} />
       <Card className="flex flex-wrap items-center gap-2 px-3 py-2.5">
-        <Select size="sm" value={set} onChange={(v) => { setParams({ set: v }); reset(); }} options={(sets.data ?? []).map((s) => ({ value: s.set, label: s.set, hint: `${s.runs.length} runs · ${s.samples.toLocaleString()}` }))} className="w-80 font-mono text-[12.5px]" />
+        <Select size="sm" value={set} onChange={(v) => { setParams({ set: v }); reset(); }} options={(sets.data ?? []).map((s) => ({ value: s.set, label: s.set, hint: `${s.runs.length} runs · ${s.samples.toLocaleString()}` }))} className="w-80 max-w-full font-mono text-[12.5px]" />
         {info && <RunPicker runs={info.runs} picked={slugs} onPick={(v) => { setChoice((c) => ({ ...c, [set]: v })); setPage(0); }} project={hub.project} />}
         <Switch checked={grouped} onChange={(v) => { setGrouped(v); setPref("datasets.grouped", v); }} label="Group seeds" />
-        <Input value={f.q ?? ""} onChange={(e) => setFilter("q", e.target.value)} placeholder="sample id or any fact" className="h-8 w-52" />
-        <div className="ml-auto flex items-center gap-2">
-          {(pg?.values.length ?? 0) > 1 && <Select size="sm" value={pg!.value} onChange={(v) => { setValue(v); setPage(0); }} options={pg!.values.map((v) => ({ value: v, label: `Number: ${v}` }))} className="w-44" />}
-          <Select size="sm" value={sort} onChange={(v) => { setSort(v); setPage(0); }} options={[...(scored ? [{ value: "wrong", label: "Most runs wrong" }] : []), { value: "disagree", label: "Most disagreement" }, ...(pg?.value ? [{ value: "value", label: `Highest mean ${pg.value}` }, { value: "spread", label: `Widest spread of ${pg.value}` }] : []), { value: "score", label: "Highest mean score" }, ...(f.pred_class ? [{ value: "pred", label: `Most runs predicting ${f.pred_class}` }] : []), { value: "sample", label: "Sample order" }]} className="w-56" />
+        <Input value={f.q ?? ""} onChange={(e) => setFilter("q", e.target.value)} placeholder="sample id or any fact" className="h-8 w-52 max-w-full" />
+        <div className="ml-auto flex max-w-full flex-wrap items-center gap-2">
+          {(pg?.values.length ?? 0) > 1 && <Select size="sm" value={pg!.value} onChange={(v) => { setValue(v); setPage(0); }} options={pg!.values.map((v) => ({ value: v, label: `Number: ${v}` }))} className="w-44 max-w-full" />}
+          <Select size="sm" value={sort} onChange={(v) => { setSort(v); setPage(0); }} options={[...(scored ? [{ value: "wrong", label: "Most runs wrong" }] : []), { value: "disagree", label: "Most disagreement" }, ...(pg?.value ? [{ value: "value", label: `Highest mean ${pg.value}` }, { value: "spread", label: `Widest spread of ${pg.value}` }] : []), { value: "score", label: "Highest mean score" }, ...(f.pred_class ? [{ value: "pred", label: `Most runs predicting ${f.pred_class}` }] : []), { value: "sample", label: "Sample order" }]} className="w-56 max-w-full" />
         </div>
       </Card>
       {!slugs.length && <Empty title="No run chosen">Tick at least one run to see its calls.</Empty>}

@@ -77,7 +77,8 @@ TOOLS = {
                         body=_s("Markdown"), kind=_s("note (default), question, request, objection, support or response"),
                         reply_to={"type": "integer", "description": "Id of the comment being answered"},
                         anchor=_s("What exactly it is about, e.g. 'chart: val/loss, step 1100'"))),
-    "resolve": ("Set a comment's status. Resolving a person's comment needs a reference to what answers it.",
+    "resolve": ("Set a comment's status. Resolving a person's comment needs a reference to what answers it; an "
+                "objection is resolved only by whoever raised it or by a person.",
                 _schema(["id"], id={"type": "integer"}, status=_s("resolved (default), acknowledged or open"),
                         ref=_s("What answers it, e.g. run:<follow-up-run>"))),
     "note": ("Add a dated note to the timeline of one of your runs.", _schema(["run", "body"], run=RUN, body=_s("Text"))),
@@ -130,7 +131,7 @@ def call(hub: Hub, name: str, a: dict) -> list[dict]:
     if name == "inbox":
         box = hub.get("/api/inbox", project=hub.project)
         if a.get("ack"):
-            hub.post("/api/inbox/ack")
+            hub.post("/api/inbox/ack", {"projects": box["projects"], "as_of": box["as_of"]})
         return [_text(_fmt_inbox(box) or "Nothing is waiting for you.")]
     if name == "handbook":
         h = hub.get("/api/handbook")

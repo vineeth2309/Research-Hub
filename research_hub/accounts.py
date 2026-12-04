@@ -168,10 +168,16 @@ class Accounts:
     def login(self, identifier, password, ip="", client="") -> dict:
         """Check an email (or name) and password; returns a new session {token, csrf, name}."""
         ident = str(identifier or "").strip().lower()
+        find = "SELECT name, password_hash, status FROM participants WHERE kind='human' AND (email=? OR name=?)"
+        with self.connect() as conn:
+            row = conn.execute(find, (ident, ident)).fetchone()
+        # the slow hash is checked outside the write lock, so sign-ins never hold up logging
+        ok = check_password(str(password or ""), row["password_hash"] if row else _DUMMY_HASH)
         with self.connect(write=True) as conn:
-            row = conn.execute("SELECT name, password_hash, status FROM participants WHERE kind='human' AND "
-                               "(email=? OR name=?)", (ident, ident)).fetchone()
-            ok = check_password(str(password or ""), row["password_hash"] if row else _DUMMY_HASH)
+            if row and ok:  # the password may have changed while it was being checked
+                again = conn.execute(find, (ident, ident)).fetchone()
+                ok = again is not None and again["password_hash"] == row["password_hash"]
+                row = again
             if not row or not ok:
                 self._audit(conn, {"name": ident[:60], "ip": ip}, "login.failed")
                 conn.commit()
@@ -206,9 +212,13 @@ class Accounts:
                 key = conn.execute("SELECT id, participant, last_used FROM api_keys WHERE key_hash=? AND revoked='' AND "
                                    "(expires='' OR expires>?)", (h, ts)).fetchone()
                 if not key:
-                    run = conn.execute("SELECT slug, owner FROM runs WHERE ingest_token_hash=?", (h,)).fetchone()
-                    if run:
-                        return {"name": run["owner"], "kind": "ingest", "run": run["slug"], "admin": False, "via": "ingest"}
+                    run = conn.execute("SELECT slug, owner, project FROM runs WHERE ingest_token_hash=?", (h,)).fetchone()
+                    if run:  # a run's token lasts only while its owner is active and may still log to the project
+                        self._actor(conn, run["owner"], "ingest")
+                        ingest = {"name": run["owner"], "kind": "ingest", "run": run["slug"], "admin": False, "via": "ingest"}
+                        if rank(self._role(conn, ingest, run["project"])) < rank("member"):
+                            raise Unauthorized(f"{run['owner']} can no longer log to {run['project']}")
+                        return ingest
                     raise Unauthorized("unknown, revoked or expired API key")
                 actor = self._actor(conn, key["participant"], "key")
                 if key["last_used"] < stale:
@@ -219,9 +229,10 @@ class Accounts:
                 if not row:
                     raise Unauthorized("your session has ended; sign in again")
                 actor = {**self._actor(conn, row["participant"], "session"), "csrf": row["csrf"]}
-                if row["last_seen"] < stale:  # the sliding expiry moves with it
+                if row["last_seen"] < stale:  # the sliding expiry moves with it, and so does the browser's cookie
                     touch.append(("UPDATE sessions SET last_seen=?, expires=? WHERE id_hash=?",
                                   (ts, _later(days=SESSION_DAYS), hash_token(session))))
+                    actor["renewed"] = True
         if actor.pop("last_seen") < stale:
             touch.append(("UPDATE participants SET last_seen=? WHERE name=?", (ts, actor["name"])))
         if touch:

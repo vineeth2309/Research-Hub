@@ -161,10 +161,38 @@ class Evals:
                 raise HubError(f"bad file: {e}") from None
         return out
 
-    def missing_blobs(self, shas: list) -> list[str]:
+    def missing_blobs(self, actor, shas: list) -> list[str]:
+        """The files the caller has to upload: those the hub lacks, and those it cannot see. A file another project
+        holds is uploaded again (and stored once), so this cannot be used to learn what other projects logged."""
         if not isinstance(shas, list) or len(shas) > 20000:
             raise HubError("shas must be a list of at most 20000 sha256 ids")
-        return [s for s in shas if not self.db.has_blob(str(s))]
+        with self.connect() as conn:
+            return [s for s in shas
+                    if not self.db.has_blob(str(s)) or not self._blob_visible(conn, actor, str(s), links=False)]
+
+    def blob_visible(self, actor, sha: str) -> bool:
+        with self.connect() as conn:
+            return self._blob_visible(conn, actor, sha)
+
+    def _blob_visible(self, conn, actor, sha, links=True) -> bool:
+        """A file is visible to whoever can open a project that uses it: in a run's images, charts, model graphs or
+        per-sample results, or (``links``, which reads every note, message and comment) linked from text there."""
+        if actor.get("admin"):
+            return True
+        runs = conn.execute(
+            "SELECT DISTINCT r.project FROM runs r WHERE r.slug IN (SELECT run FROM artifacts WHERE blob_sha=:s "
+            "UNION SELECT run FROM eval_layers WHERE blob_sha=:s UNION SELECT run FROM charts WHERE blob_sha=:s "
+            "UNION SELECT run FROM model_graphs WHERE blob_sha=:s)", {"s": sha})
+        if any(self._role(conn, actor, p) for (p,) in runs):
+            return True
+        if not links:
+            return False
+        link = f"%/blobs/{sha}%"
+        linked = [p for (p,) in conn.execute("SELECT project FROM posts WHERE body LIKE ? UNION "
+                                             "SELECT project FROM messages WHERE body LIKE ?", (link, link))]
+        linked += [self._project_of(conn, t) for (t,) in conn.execute("SELECT target FROM comments WHERE body LIKE ?",
+                                                                       (link,))]
+        return any(p and self._role(conn, actor, p) for p in linked)
 
     def _set_id(self, conn, project, name, create=False) -> int:
         if not isinstance(name, str) or not EVAL_SET.fullmatch(name):

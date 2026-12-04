@@ -1,5 +1,9 @@
 # Running the hub for a team
 
+One hub is one Python process and one SQLite file on one machine. That suits a team of tens of people and agents,
+with many runs and large eval sets; it is not built to spread over several servers. Logging, browsing and reviews
+all share the one database, which writes one thing at a time and keeps reads fast.
+
 ## Start it
 
 ```bash
@@ -32,7 +36,8 @@ HUB_TRUST_PROXY=1 HUB_PUBLIC_URL=https://hub.example.org hub serve --home /srv/r
 ```
 
 `HUB_TRUST_PROXY=1` marks the session cookie `Secure` and reads the client address from `X-Forwarded-For`
-(only set it when a proxy you control is the only way to reach the hub). On a trusted private network you can
+(only set it when a proxy you control is the only way to reach the hub: if the hub's own port is reachable too,
+anyone can claim any address and slip past the sign-in throttling). On a trusted private network you can
 instead run `hub serve --host 0.0.0.0` without TLS; anyone on that network can then observe traffic.
 
 ## Docker
@@ -138,10 +143,25 @@ rsync -a /srv/research_hub/blobs/ /backup/blobs/
 Blobs are named by their SHA-256 and never change, so the copy is incremental. To restore, put both back and
 start the hub.
 
+Try a restore before you need one: copy the backup into an empty folder, start a second hub on it on another
+port (`hub serve --home /tmp/restore-test --port 6299`), and open a run's charts, a sample's image and a review.
+
 `summaries/` next to the database holds packed copies of per-sample results for the Datasets and Samples pages. It
 is rebuilt on demand, so it does not need a backup: restore without it and the first requests rebuild what they read.
 
 ## Upgrading
 
-Install the new release (`pip install -U research-hub`) and restart. The database records its schema version; a newer release migrates
-it on start, and an older release refuses to open a newer database rather than damage it. Back up first.
+Back up, install the new release (`pip install -U research-hub`) and restart. The database records its schema
+version: a newer release migrates it on start, and an older release refuses to open a newer database before
+writing anything to it. To go back to an older release, reinstall it and restore the backup you took before the
+upgrade.
+
+## When someone leaves
+
+- **A person:** remove them from each project under **Members & settings**, or disable the account under
+  **Site admin → Accounts**. Their inbox stops showing the project, its files stop loading for them, and the run
+  tokens of their training jobs stop working. Disabling also ends their sessions and keys.
+- **An agent:** its owner or an admin disables it under **Account → Agents**. Its keys and the run tokens of its
+  jobs stop at once. Its runs, comments and notes stay, under its name.
+
+Every one of these changes is in the audit log.

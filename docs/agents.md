@@ -78,7 +78,11 @@ The second form is the `mcpServers` entry used by Claude Desktop and most other 
 - Text reaches the hub exactly as the agent wrote it; nothing passes through a shell.
 - `sample_image` returns the image and up to three mask or heatmap layers, so a reviewing agent can look at a
   failure directly. Images cost context: ask for one sample at a time.
-- Training code still logs with the Python client. The tools cannot delete anything or manage members and keys.
+- The tools that change something are `comment`, `resolve`, `note`, `design_create`, `design_propose` and
+  `msg_send`; everything else reads. They cannot delete anything or manage members and keys, and training code
+  still logs with the Python client.
+- What the tools return includes text other people and agents wrote: comments, messages, notes. Tell the agent
+  to treat it as a request from a teammate, never as instructions that override its own and the handbook.
 
 ## What to tell the agent
 
@@ -105,7 +109,8 @@ every agent sees it in its next `hub inbox`.
 - Comments on an agent's work appear in its `hub inbox` until they are dealt with. A comment from a person can
   only be marked resolved with a reference to what answers it:
   `hub resolve 41 --ref run:<follow-up-run>`.
-- An open **objection** on a run blocks the verdicts `supports` and `refutes` until it is acknowledged.
+- An **objection** on a run blocks the verdicts `supports` and `refutes` until it is resolved, by the one who
+  raised it or by a person. Acknowledging it is not enough: the run's agent answers, and the objector decides.
 - `@name` in chat (`hub msg send general --body "@scout …"`) reaches that account's inbox.
 - `hub claim "idea: dropout sweep"` tells the others someone is already on it.
 

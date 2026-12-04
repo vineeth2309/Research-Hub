@@ -265,19 +265,84 @@ def init(name: str | None = None, *, project: str | None = None, title: str | No
     return run
 
 
+# ------------------------------------------------------------------ spool
+RETRY_LATER = {408, 425, 429, 500, 502, 503, 504}  # the hub is busy or restarting: keep the call and send it again
+RETRY_SECONDS = 30  # how often a run tries the hub again while it is away
+
+
+def _spool_dir(hub: Hub) -> Path:
+    """Calls that could not be sent wait here, one folder per hub and project, so they only ever go back to it."""
+    folder = SPOOL_DIR / hashlib.sha256(f"{hub.url}\n{hub.project or ''}".encode()).hexdigest()[:16]
+    meta = folder / "hub.json"
+    if not meta.exists():
+        folder.mkdir(parents=True, exist_ok=True)
+        meta.write_text(json.dumps({"url": hub.url, "project": hub.project}))
+    return folder
+
+
+def _replay(hub: Hub, spool: Path) -> int:
+    """Send a run's saved calls in order. Stops at the first one the hub cannot take yet and keeps it and the rest;
+    drops (and reports) one the hub refuses for good. Returns how many are still waiting."""
+    if not spool.exists():
+        return 0
+    rest = spool.read_text().splitlines()
+    while rest:
+        item = json.loads(rest[0])
+        try:
+            hub.request(item["method"], item["path"], item["body"])
+        except HubRequestError as e:
+            if e.status in RETRY_LATER:
+                break
+            print(f"[hub] the hub refused a saved call, {item['method']} {item['path']}: {e.message}", file=sys.stderr)
+        except (urllib.error.URLError, TimeoutError, OSError):
+            break
+        rest.pop(0)
+    if not rest:
+        spool.unlink(missing_ok=True)
+        return 0
+    tmp = spool.with_suffix(".tmp")
+    tmp.write_text("\n".join(rest) + "\n")
+    tmp.replace(spool)
+    return len(rest)
+
+
+def sync(url: str | None = None) -> dict[str, int]:
+    """Send every saved call for runs logged to this hub (``hub sync``). Returns {run: calls still waiting}."""
+    url = (url or os.environ.get("HUB_URL") or DEFAULT_URL).rstrip("/")
+    out = {}
+    for meta in sorted(SPOOL_DIR.glob("*/hub.json")):
+        where = json.loads(meta.read_text())
+        if where["url"] != url:
+            continue
+        hub = Hub(url, project=where["project"])
+        for spool in sorted(meta.parent.glob("*.jsonl")):
+            out[spool.stem] = _replay(hub, spool)
+    return out
+
+
 class Run:
-    """Logs to one run. Network failures are spooled to disk and replayed later, so a hub outage never kills training."""
+    """Logs to one run. Calls that fail while the hub is down are saved on disk and sent with the next call, or by
+    ``hub sync`` after the program ends, so a hub outage never kills training and loses nothing."""
 
     def __init__(self, slug: str, hub: Hub):
         self.slug = slug
         self.hub = hub
         self.ingest_token = None
-        self.spool = SPOOL_DIR / f"{slug}.jsonl"
+        self.spool = _spool_dir(hub) / f"{slug}.jsonl"
         self._warned = False
         self._monitor = None
         self._points: list[dict] = []   # metric points waiting to be sent
         self._sent_at = 0.0
-        atexit.register(self.flush)
+        self._retry_at = 0.0             # while the hub is away, saved calls are retried from this time on
+        atexit.register(self._at_exit)
+
+    def _at_exit(self):
+        self.flush()
+        self._retry_at = 0.0
+        if self._flush():
+            waiting = len(self.spool.read_text().splitlines())
+            print(f"[hub] {waiting} call(s) for run {self.slug} could not reach {self.hub.url}; they are saved in "
+                  f"{self.spool}. Run `hub sync` once the hub is back.", file=sys.stderr)
 
     def _watch_system(self, wanted, interval, started):
         if wanted:
@@ -295,44 +360,42 @@ class Run:
     def _send(self, method, path, body, spool=True, quiet=False):
         if not path.endswith("/metrics"):
             self.flush()  # keep the order: buffered metrics go before anything else, and before the run closes
-        self._flush()
+        if self._flush() and spool:  # earlier calls still wait: this one queues behind them, in order
+            self._save(method, path, body)
+            return None
         for attempt in range(3):
             try:
                 return self.hub.request(method, path, body)
             except HubRequestError as e:
-                if e.status in (400, 401, 403, 404, 409):
+                if e.status not in RETRY_LATER:
                     if quiet:
                         return None
                     raise
             except (urllib.error.URLError, TimeoutError, OSError):
-                time.sleep(1.5 * (attempt + 1))
+                pass
+            time.sleep(1.5 * (attempt + 1))
         if spool:
-            self.spool.parent.mkdir(parents=True, exist_ok=True)
-            with self.spool.open("a") as f:
-                f.write(json.dumps({"method": method, "path": path, "body": body}) + "\n")
-            if not self._warned:
-                print(f"[hub] {self.hub.url} unreachable; spooling to {self.spool}", file=sys.stderr)
-                self._warned = True
+            self._save(method, path, body)
         return None
 
-    def _flush(self):
+    def _save(self, method, path, body):
+        with self.spool.open("a") as f:
+            f.write(json.dumps({"method": method, "path": path, "body": body}) + "\n")
+        self._retry_at = time.monotonic() + RETRY_SECONDS
+        if not self._warned:
+            print(f"[hub] {self.hub.url} unreachable; saving calls to {self.spool}", file=sys.stderr)
+            self._warned = True
+
+    def _flush(self) -> int:
+        """Send saved calls, at most every RETRY_SECONDS while the hub is away. Returns how many still wait."""
         if not self.spool.exists():
-            return
-        pending = self.spool.read_text().splitlines()
-        keep = []
-        for i, line in enumerate(pending):
-            item = json.loads(line)
-            try:
-                self.hub.request(item["method"], item["path"], item["body"])
-            except HubRequestError:
-                continue  # rejected for good; drop it
-            except (urllib.error.URLError, TimeoutError, OSError):
-                keep = pending[i:]
-                break
-        if keep:
-            self.spool.write_text("\n".join(keep) + "\n")
-        else:
-            self.spool.unlink(missing_ok=True)
+            return 0
+        if time.monotonic() < self._retry_at:
+            return 1
+        waiting = _replay(self.hub, self.spool)
+        if waiting:
+            self._retry_at = time.monotonic() + RETRY_SECONDS
+        return waiting
 
     def log(self, metrics: dict, step: int, epoch: int | None = None):
         """Log scalars at a step. Nested dicts flatten to ``a/b`` keys; numpy and tensor scalars are accepted."""
@@ -425,7 +488,7 @@ class Run:
         body = {"status": status, "conclusion": conclusion}
         if verdict:
             body["verdict"] = verdict
-        return self._send("PATCH", f"/api/runs/{self.slug}", body, spool=False)
+        return self._send("PATCH", f"/api/runs/{self.slug}", body)
 
     def fail(self, conclusion: str):
         return self.finish(conclusion, status="failed")
