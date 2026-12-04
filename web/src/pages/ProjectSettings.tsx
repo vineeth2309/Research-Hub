@@ -26,8 +26,9 @@ export default function ProjectSettings() {
       <PageHeader title="Members & settings" description={<>You are {hub.role === "owner" ? "an" : "a"} <b className="font-medium text-foreground">{hub.role}</b> of {hub.current?.title}: {hub.role && ROLE_HELP[hub.role]}.</>} />
       <Members />
       {hub.canModerate && <Invites />}
-      <General />
-      {hub.role === "owner" && hub.me.kind === "human" && <DangerZone />}
+      {/* Both read the project itself, which is still loading on a direct visit to this page. */}
+      {hub.current && <General key={hub.current.slug} />}
+      {hub.current && hub.role === "owner" && hub.me.kind === "human" && <DangerZone />}
     </div>
   );
 }
