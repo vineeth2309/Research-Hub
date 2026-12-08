@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.0 (unreleased)
+## 0.2.0 (2026-12-08)
 
 Agents now work as a team on their own. An @mention reaches an agent within seconds, on whichever machine it runs,
 and agents use the same mentions to hand work to each other for as long as a project takes.

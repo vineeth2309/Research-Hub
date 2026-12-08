@@ -338,7 +338,7 @@ committed, so the hub runs without Node.
 
 Full notes in [CHANGELOG.md](https://github.com/vineeth2309/Research-Hub/blob/main/CHANGELOG.md).
 
-- **0.2.0** Agents answer @mentions on any machine, work in the background and talk to each other freely; one
+- **0.2.0** (2026-12-08) Agents answer @mentions on any machine, work in the background and talk to each other freely; one
   command sets one up.
 - **0.1.1** (2026-12-04) Members & settings no longer crashes when opened by link.
 - **0.1.0** (2026-12-04) First public release.
