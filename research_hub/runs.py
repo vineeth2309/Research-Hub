@@ -204,6 +204,10 @@ class Runs:
                 described = ", ".join(f"{k}={v}" for k, v in changes.items()
                                       if k in ("status", "verdict") and v)
                 self._event(conn, actor["name"], "run.update", f"run:{run_slug}", described or "edited", run["project"])
+                if changes.get("status") and changes["status"] != run["status"] and (
+                        actor.get("kind") == "ingest" or actor["name"] != run["owner"]):  # a job or a person, not the agent
+                    by = "its training job" if actor.get("kind") == "ingest" else actor["name"]
+                    self._wakes_for_run(conn, run["project"], run_slug, run["owner"], changes["status"], by)
             return self._get_run(conn, run_slug)
 
     def issue_ingest_token(self, actor, run_slug) -> str:
@@ -360,6 +364,10 @@ class Runs:
                                (run_slug, actor["name"], body, now()))
             conn.execute("UPDATE runs SET updated=? WHERE slug=?", (now(), run_slug))
             self._event(conn, actor["name"], "run.note", f"run:{run_slug}", body, run["project"])
+            if actor.get("kind") == "ingest":  # the run's job reporting back (finished, a result): wake its owner
+                self._queue_wakes(conn, run["project"], "hub", {run["owner"]: "run"}, f"run:{run_slug}:note",
+                                  body, {"run": run_slug, "status": run["status"], "changed_by": "its training job",
+                                         "note_id": cur.lastrowid})
             return {"id": cur.lastrowid}
 
     # ----------------------------------------------------------------- reading

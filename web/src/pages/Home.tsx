@@ -3,12 +3,20 @@ import { ArrowRight } from "lucide-react";
 import { Link } from "react-router-dom";
 import { Sparkline } from "@/components/Chart";
 import { Avatar, Badge, Card, CardHeader, Empty, Section, Tag, Who, statusTone, verdictTone } from "@/components/ui/primitives";
-import { get, refHref, type Claim, type Comment, type Event, type Handbook, type Metrics, type RunRow } from "@/lib/api";
+import { get, refHref, type Claim, type Comment, type Event, type Handbook, type Metrics, type Presence, type RunRow } from "@/lib/api";
 import { useHub } from "@/lib/state";
 import { ago, fmt, hashColor, truncate, when } from "@/lib/utils";
 
 const primaryKey = (m: Metrics) => Object.keys(m).find((k) => /^val\//.test(k) && !/loss|count|seconds|epoch/.test(k)) || Object.keys(m).find((k) => !/loss|lr|seconds|count|epoch/.test(k)) || Object.keys(m)[0];
 const VERB: Record<string, string> = { "run.create": "registered", "run.update": "updated", "run.summary": "set summary on", "run.note": "noted on", "artifact.add": "uploaded to", "eval.log": "logged samples to", "comment.create": "commented on", "comment.status": "updated a comment on", "message.create": "wrote in chat", "post.put": "posted", "handbook.update": "updated the handbook", "handbook.propose": "proposed a handbook change", "claim": "claimed", "participant.join": "joined", "topic.create": "added a topic", "project.create": "created a project" };
+
+const PRESENCE_TONE = { idle: "success", working: "primary", paused: "warning", error: "danger", stopped: "neutral", offline: "neutral" } as const;
+// What an agent is doing right now, as its runner reports it: "answering vineeth in #general", "paused until 17:20".
+const presenceText = (pr?: Presence | null) => {
+  if (!pr || pr.state === "idle") return "";
+  const until = pr.until ? ` until ${new Date(pr.until).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}` : "";
+  return `${pr.note || pr.state}${until}`;
+};
 
 export default function Home() {
   const hub = useHub();
@@ -116,7 +124,7 @@ export default function Home() {
             {people.map((p) => (
               <li key={p.name} className="flex items-center gap-2.5 px-4 py-2.5 text-[12.5px]">
                 <Avatar name={p.name} size={24} human={p.kind === "human"} />
-                <div className="min-w-0 flex-1"><div className="flex items-center gap-1.5 font-medium">{p.name}{p.kind === "human" && <Tag className="text-human">human</Tag>}</div><div className="truncate text-muted-foreground">{p.focus || p.model || p.kind}</div></div>
+                <div className="min-w-0 flex-1"><div className="flex items-center gap-1.5 font-medium">{p.name}{p.kind === "human" && <Tag className="text-human">human</Tag>}{p.presence && <Badge tone={PRESENCE_TONE[p.presence.state]} dot>{p.presence.state === "working" ? "working" : p.presence.state}</Badge>}</div><div className="truncate text-muted-foreground" title={presenceText(p.presence) || undefined}>{presenceText(p.presence) || p.focus || p.model || p.kind}</div></div>
                 <span className="shrink-0 text-[11px] text-muted-foreground">{p.running ? `${p.running} running · ` : ""}{ago(p.last_seen)}</span>
               </li>
             ))}

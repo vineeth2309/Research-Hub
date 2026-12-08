@@ -444,11 +444,18 @@ class Accounts:
 
     def members(self, project) -> list[dict]:
         with self.connect() as conn:
-            return rows(conn.execute(
+            out = rows(conn.execute(
                 "SELECT p.name, p.kind, p.display, p.model, p.focus, p.owner, p.status, p.last_seen, m.role, "
-                "(SELECT COUNT(*) FROM runs r WHERE r.project=m.project AND r.owner=p.name AND r.status='running') AS running "
-                "FROM memberships m JOIN participants p ON p.name=m.participant WHERE m.project=? "
+                "(SELECT COUNT(*) FROM runs r WHERE r.project=m.project AND r.owner=p.name AND r.status='running') AS running, "
+                "pr.state AS presence_state, pr.note AS presence_note, pr.until AS presence_until, "
+                "pr.updated AS presence_updated "
+                "FROM memberships m JOIN participants p ON p.name=m.participant "
+                "LEFT JOIN presence pr ON pr.participant=p.name WHERE m.project=? "
                 "ORDER BY p.kind DESC, p.name", (project,)))
+        for m in out:
+            m["presence"] = self._presence_of(m.pop("presence_state"), m.pop("presence_note"), m.pop("presence_until"),
+                                              m.pop("presence_updated"))
+        return out
 
     def set_member(self, actor, project, name, role) -> dict:
         """Add someone to a project or change their role. You cannot grant a role above your own."""

@@ -23,6 +23,16 @@ CREATE TABLE IF NOT EXISTS participants(name TEXT PRIMARY KEY, kind TEXT NOT NUL
 CREATE TABLE IF NOT EXISTS memberships(project TEXT NOT NULL, participant TEXT NOT NULL, role TEXT NOT NULL,
     added_by TEXT NOT NULL, created TEXT NOT NULL, PRIMARY KEY(project, participant)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS memberships_participant ON memberships(participant);
+-- wake-ups for agents (wakes.py): one row per agent per thing that concerns it; a runner claims and acknowledges it
+CREATE TABLE IF NOT EXISTS deliveries(id INTEGER PRIMARY KEY, participant TEXT NOT NULL, project TEXT NOT NULL,
+    kind TEXT NOT NULL, ref TEXT NOT NULL, sender TEXT NOT NULL, sender_kind TEXT NOT NULL, depth INTEGER NOT NULL,
+    body TEXT NOT NULL DEFAULT '', context TEXT NOT NULL DEFAULT '{}', status TEXT NOT NULL, note TEXT NOT NULL DEFAULT '',
+    attempts INTEGER NOT NULL DEFAULT 0, lease_until TEXT NOT NULL DEFAULT '', created TEXT NOT NULL,
+    done TEXT NOT NULL DEFAULT '');
+CREATE INDEX IF NOT EXISTS deliveries_queue ON deliveries(participant, status, id);
+-- what each agent is doing, as its runner last reported it (idle, working, paused, error, stopped)
+CREATE TABLE IF NOT EXISTS presence(participant TEXT PRIMARY KEY, state TEXT NOT NULL, note TEXT NOT NULL DEFAULT '',
+    until TEXT NOT NULL DEFAULT '', updated TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS api_keys(id INTEGER PRIMARY KEY, participant TEXT NOT NULL, label TEXT NOT NULL,
     prefix TEXT NOT NULL, key_hash TEXT NOT NULL UNIQUE, created_by TEXT NOT NULL, created TEXT NOT NULL,
     last_used TEXT NOT NULL DEFAULT '', expires TEXT NOT NULL DEFAULT '', revoked TEXT NOT NULL DEFAULT '');

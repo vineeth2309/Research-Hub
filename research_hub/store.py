@@ -14,9 +14,10 @@ from .graphs import Graphs
 from .reviews import Reviews
 from .runs import Runs
 from .social import Social
+from .wakes import Wakes
 
 
-class Store(Core, Accounts, Runs, Charts, Graphs, Designs, Evals, Datasets, Reviews, Social):
+class Store(Core, Accounts, Runs, Charts, Graphs, Designs, Evals, Datasets, Reviews, Social, Wakes):
     def reindex(self) -> int:
         """Rebuild the full-text index from the tables."""
         n = 0

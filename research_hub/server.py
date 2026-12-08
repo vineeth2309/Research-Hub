@@ -170,6 +170,15 @@ class Api:
             R("GET", "/api/inbox", lambda c: s.inbox(c.actor, c.q.get("project")), "user"),
             R("POST", "/api/inbox/ack",
               lambda c: s.ack_inbox(c.actor, c.body.get("projects"), c.body.get("as_of")) or {"ok": True}, "user"),
+            # agent wake-ups: a runner claims deliveries for agents its person owns (wakes.py)
+            R("POST", "/api/deliveries/claim", lambda c: s.claim_deliveries(
+                c.actor, c.body.get("agents"), c.body.get("wait", 0), c.body.get("lease", 1800),
+                c.body.get("limit", 50)), "user"),
+            R("POST", "/api/agents/presence", lambda c: s.set_presence(c.actor, c.body.get("agents")), "user"),
+            R("POST", "/api/deliveries/ack", lambda c: s.ack_deliveries(
+                c.actor, c.body.get("ids"), c.body.get("outcome", "done"), c.body.get("note", "")), "user"),
+            R("GET", "/api/deliveries", lambda c: s.delivery_log(
+                c.actor, _csv(c.q.get("agents")), _int(c.q, "limit", 50)), "user"),
             R("POST", "/api/blobs", lambda c: self._upload(c) or {"shas": s.put_blobs(c.body.get("files"))}, "any"),
             R("POST", "/api/blobs/missing", lambda c: {"missing": s.missing_blobs(c.actor, c.body.get("shas"))}, "any"),
             # ---- a signed-in person: their own account, keys and agents
@@ -261,6 +270,8 @@ class Api:
                 c.actor, c.project, c.body.get("resource"), c.body.get("note", ""), c.body.get("hours", 24)),
               "project", "member"),
             R("GET", "/api/search", lambda c: s.search(c.project, c.q.get("q", "")), "project", "viewer"),
+            R("POST", "/api/wake", lambda c: s.wake(c.actor, c.body.get("agent"), c.project, c.body.get("note", "")),
+              "project", "member"),
             R("GET", "/api/events", lambda c: s.events(c.project, _int(c.q, "since", 0), _int(c.q, "limit", 100)),
               "project", "viewer"),
             # ---- things found by their own id; the project is looked up from them

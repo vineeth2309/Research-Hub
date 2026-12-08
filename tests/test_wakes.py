@@ -1,0 +1,717 @@
+"""Agent wake-ups: what queues a delivery, who may claim it, leases, and the runner waking a real process."""
+
+import json
+import shutil
+import sys
+import textwrap
+import threading
+import time
+from datetime import datetime, timezone
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+
+from research_hub import client as hubclient
+from research_hub import runner as hubrunner
+from research_hub.cli import main as cli
+from research_hub.server import Api, make_handler
+from research_hub.store import Store
+
+PASSWORD = "correct horse battery"
+REPO = Path(__file__).resolve().parents[1]
+
+
+class Site:
+    def __init__(self, url, store):
+        self.url, self.store = url, store
+        store.create_admin("ada", "ada@example.org", PASSWORD)
+        self.ada_key = store.create_key({"name": "ada", "kind": "human", "admin": True}, "ada", "tests")["key"]
+        self.ada = self.hub(self.ada_key, "demo")
+        self.ada.post("/api/projects", {"slug": "demo", "title": "Demo"})
+        self.ada.post("/api/projects", {"slug": "other", "title": "Other"})
+        self.keys = {}
+
+    def hub(self, key, project="demo"):
+        h = hubclient.Hub(self.url, key, project=project)
+        h.token = key
+        return h
+
+    def agent(self, name, projects=("demo",)):
+        self.keys[name] = self.ada.post("/api/agents", {"name": name, "projects": list(projects)})["key"]
+        return self.hub(self.keys[name])
+
+    def person(self, name, role="member"):
+        token = self.ada.post("/api/invites", {"project": "demo", "role": role, "email": f"{name}@example.org"})["token"]
+        self.hub(None).post("/api/auth/signup", {"name": name, "email": f"{name}@example.org", "password": PASSWORD,
+                                                 "invite": token})
+        key = self.store.create_key({"name": name, "kind": "human", "admin": False}, name, "tests")["key"]
+        return self.hub(key)
+
+    def log(self, *agents):
+        return self.ada.get("/api/deliveries", agents=",".join(agents), limit=100)
+
+    def settings(self, **kw):
+        self.ada.patch("/api/projects/demo", {"settings": kw})
+
+
+@pytest.fixture
+def site(tmp_path, monkeypatch):
+    store = Store(tmp_path / "hub")
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(Api(store)))
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{httpd.server_port}"
+    monkeypatch.setenv("HUB_URL", url)
+    for var in ("HUB_TOKEN", "HUB_PROJECT", "HUB_AGENT"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setattr(hubclient, "CRED_PATH", tmp_path / "creds.json")
+    yield Site(url, store)
+    httpd.shutdown()
+
+
+def denied(match):
+    return pytest.raises(hubclient.HubRequestError, match=match)
+
+
+def test_what_wakes_an_agent(site):
+    scout = site.agent("scout")
+    site.agent("critic")
+    site.agent("stranger", projects=("other",))
+    bo = site.person("bo")
+
+    # a person's @mention wakes each mentioned agent in the project, and nobody else
+    m = bo.post("/api/channels/general/messages", {"body": "@scout @stranger @nobody have a look"})
+    assert m["woken"] == ["scout"]
+    [d] = site.log("scout")
+    assert (d["kind"], d["ref"], d["sender"], d["sender_kind"], d["status"]) == \
+        ("mention", f"message:{m['id']}", "bo", "human", "pending")
+    assert d["context"] == {"channel": "general", "message_id": m["id"], "parent_id": None}
+    assert site.log("stranger", "critic") == []  # not a member of demo / not mentioned
+
+    # an agent mentioning itself does not wake itself; a reply in its thread does
+    root = scout.post("/api/channels/general/messages", {"body": "@scout note to self: started"})
+    assert root["woken"] == []
+    assert bo.post("/api/channels/general/messages", {"body": "nice", "parent_id": root["id"]})["woken"] == ["scout"]
+    assert site.log("scout")[0]["kind"] == "reply"
+
+    # feedback on its run, replies to its comments, mentions in comments
+    run = scout.post("/api/runs", {"slug": "baseline", "title": "baseline", "category": "ablation"})["slug"]
+    c = bo.post("/api/comments", {"target": f"run:{run}", "kind": "question", "body": "why lr 3e-4?"})
+    assert c["woken"] == ["scout"]
+    answer = scout.post("/api/comments", {"target": f"run:{run}", "body": "from the sweep", "parent_id": c["id"]})
+    assert answer["woken"] == []  # the reply goes to bo, a person; people are not woken, they read their inbox
+    assert bo.post("/api/comments", {"target": f"run:{run}", "body": "ok", "parent_id": answer["id"]})["woken"] \
+        == ["scout"]
+    assert bo.post("/api/comments", {"target": f"run:{run}", "body": "cc @critic"})["woken"] == ["critic", "scout"]
+
+    # a run changed by someone else (a maintainer, a training job's ingest token) wakes its owner
+    site.ada.patch(f"/api/runs/{run}", {"status": "failed", "conclusion": "out of memory"})
+    d = site.log("scout")[0]
+    assert (d["kind"], d["sender"], d["sender_kind"], d["context"]["status"]) == ("run", "hub", "system", "failed")
+    own = scout.post("/api/runs", {"slug": "second", "title": "second", "category": "ablation"})["slug"]
+    n = len(site.log("scout"))
+    scout.patch(f"/api/runs/{own}", {"status": "failed", "conclusion": "bug"})
+    assert len(site.log("scout")) == n  # its own change wakes nobody
+    # its background job, holding the run's own token, finishing the run does wake it
+    job = site.hub(own_token := scout.post("/api/runs", {"slug": "third", "title": "third", "category": "ablation",
+                                                         "status": "running"})["ingest_token"])
+    job.post("/api/runs/third/notes", {"body": "done: results in out/"})
+    d = site.log("scout")[0]
+    assert (d["kind"], d["body"], d["context"]["changed_by"]) == ("run", "done: results in out/", "its training job")
+    assert "wrote a note on it" in hubrunner.describe(d)
+    n = len(site.log("scout"))
+    scout.post("/api/runs/third/notes", {"body": "my own note"})
+    assert len(site.log("scout")) == n and own_token
+
+    # projects can turn wake-ups off
+    site.settings(agent_wakes="off")
+    assert bo.post("/api/channels/general/messages", {"body": "@scout hello?"})["woken"] == []
+
+
+def test_agents_talk_to_each_other_freely(site):
+    scout, critic = site.agent("scout"), site.agent("critic")
+    owner = site.hub(site.ada_key)
+
+    # default: agents reach each other with no limit on how long they go back and forth
+    site.ada.post("/api/channels/general/messages", {"body": "@scout start a long task with critic"})
+    agents = {"scout": scout, "critic": critic}
+    turn, other = "scout", "critic"
+    for hop in range(12):
+        [d] = owner.post("/api/deliveries/claim", {"agents": [turn]})
+        assert d["depth"] == hop
+        assert agents[turn].post("/api/channels/general/messages", {"body": f"@{other} step {hop}"})["woken"] == [other]
+        owner.post("/api/deliveries/ack", {"ids": [d["id"]]})
+        turn, other = other, turn
+
+    # "humans": agents' messages to each other wait, kept as "held" so the owner can see why
+    site.settings(agent_wakes="humans")
+    assert scout.post("/api/channels/general/messages", {"body": "@critic check this"})["woken"] == []
+    held = site.log("critic")[0]
+    assert held["status"] == "held" and "agent_wakes" in held["note"]
+
+    # a project may still set limits: hops from a person, and deliveries from agents per hour
+    for name in ("scout", "critic"):  # finish the chain above so depth starts again from a person
+        with site.store.connect(write=True) as conn:
+            conn.execute("UPDATE deliveries SET status='failed' WHERE participant=?", (name,))
+    site.settings(agent_wakes="all", wake_depth=1)
+    site.ada.post("/api/channels/general/messages", {"body": "@scout start"})
+    [d] = owner.post("/api/deliveries/claim", {"agents": ["scout"]})
+    assert d["depth"] == 0
+    assert scout.post("/api/channels/general/messages", {"body": "@critic your turn"})["woken"] == ["critic"]
+    owner.post("/api/deliveries/ack", {"ids": [d["id"]]})
+    [d] = owner.post("/api/deliveries/claim", {"agents": ["critic"]})
+    assert d["depth"] == 1
+    assert critic.post("/api/channels/general/messages", {"body": "@scout back to you"})["woken"] == []
+    assert "wake_depth" in site.log("scout")[0]["note"]
+
+    # and only so many per hour
+    site.settings(agent_wakes="all", wake_depth=5, wake_rate=1)
+    owner.post("/api/deliveries/ack", {"ids": [d["id"]]})
+    assert critic.post("/api/channels/general/messages", {"body": "@scout one"})["woken"] == []  # 1 already
+    assert "wake_rate" in site.log("scout")[0]["note"]
+
+
+def test_claims_leases_and_permissions(site):
+    site.agent("scout")
+    critic = site.agent("critic")
+    owner = site.hub(site.ada_key)
+    bo = site.person("bo", role="maintainer")
+
+    # a waiting claim returns as soon as something arrives
+    threading.Timer(0.5, lambda: site.ada.post("/api/channels/general/messages", {"body": "@scout ping"})).start()
+    t0 = time.monotonic()
+    [d] = owner.post("/api/deliveries/claim", {"agents": ["scout"], "wait": 20})
+    assert time.monotonic() - t0 < 3 and d["status"] == "claimed" and d["attempts"] == 1
+    t0 = time.monotonic()
+    assert owner.post("/api/deliveries/claim", {"agents": ["scout"], "wait": 1}) == []  # claimed once only
+    assert time.monotonic() - t0 >= 0.9
+
+    # retry puts it back; an expired lease puts it back; too many attempts gives up
+    owner.post("/api/deliveries/ack", {"ids": [d["id"]], "outcome": "retry", "note": "limit"})
+    assert owner.post("/api/deliveries/claim", {"agents": ["scout"]})[0]["attempts"] == 2
+    with site.store.connect(write=True) as conn:
+        conn.execute("UPDATE deliveries SET lease_until='2000-01-01T00:00:00+00:00', attempts=5")
+    assert owner.post("/api/deliveries/claim", {"agents": ["scout"]}) == []
+    assert site.log("scout")[0]["status"] == "failed"
+
+    # only the agent's owner (or the agent itself) claims; a maintainer who does not own it cannot
+    site.ada.post("/api/channels/general/messages", {"body": "@scout @critic hi"})
+    with denied("do not own"):
+        bo.post("/api/deliveries/claim", {"agents": ["scout"]})
+    with denied("do not own"):
+        critic.post("/api/deliveries/claim", {"agents": ["scout"]})
+    [mine] = critic.post("/api/deliveries/claim", {"agents": ["critic"]})
+    with denied("do not own"):
+        bo.post("/api/deliveries/ack", {"ids": [mine["id"]]})
+    critic.post("/api/deliveries/ack", {"ids": [mine["id"]]})
+    assert site.log("critic")[0]["status"] == "done"
+
+
+def test_wake_command(site, capsys, monkeypatch):
+    site.agent("scout")
+    site.person("bo")
+    monkeypatch.setenv("HUB_TOKEN", site.ada_key)
+    assert cli(["--project", "demo", "wake", "scout", "--note", "look at run 7"]) == 0
+    d = site.log("scout")[0]
+    assert (d["kind"], d["sender"], d["body"]) == ("wake", "ada", "look at run 7")
+    assert cli(["deliveries", "scout"]) == 0
+    assert "wake" in capsys.readouterr().out
+    bo_key = site.store.create_key({"name": "bo", "kind": "human", "admin": False}, "bo", "t2")["key"]
+    monkeypatch.setenv("HUB_TOKEN", bo_key)
+    assert cli(["--project", "demo", "wake", "scout"]) == 1
+    assert "agents you own" in capsys.readouterr().err
+
+
+def test_parse_reset():
+    now = datetime(2026, 12, 5, 16, 22, tzinfo=timezone.utc)
+    at = lambda s: datetime.fromtimestamp(hubrunner.parse_reset(s, now), timezone.utc)  # noqa: E731
+    assert at("You've hit your 5-hour limit · resets 5:20pm (Europe/London)") == \
+        datetime(2026, 12, 5, 17, 20, tzinfo=timezone.utc)
+    assert at("You've hit your weekly limit · resets Dec 9, 11am (Europe/London)") == \
+        datetime(2026, 12, 9, 11, 0, tzinfo=timezone.utc)
+    assert at("limit reached, resets 3am (UTC)") == datetime(2026, 12, 6, 3, 0, tzinfo=timezone.utc)
+    assert at("Rate limited. Try again in 37 minutes.") == datetime(2026, 12, 5, 16, 59, tzinfo=timezone.utc)
+    assert hubrunner.parse_reset("something else broke", now) is None
+    assert hubrunner._limited("You've hit your usage limit").status == "rate_limited"
+    assert hubrunner._limited("syntax error") is None
+
+
+FAKE_AGENT = textwrap.dedent('''
+    """A stand-in for an agent CLI: reads the prompt, answers on the hub with its own key, reports what it saw."""
+    import json, os, sys
+    from pathlib import Path
+    from research_hub.client import Hub
+    prompt = sys.stdin.read()
+    calls = Path("calls.txt")
+    n = int(calls.read_text()) + 1 if calls.exists() else 1
+    calls.write_text(str(n))
+    Path(f"prompt{n}.txt").write_text(prompt)
+    limit_first = os.environ.get("FAKE_LIMIT_FIRST") or Path("limit_first").exists()
+    if limit_first and n == 1:
+        print("You've hit your usage limit. Try again in 2 seconds.")
+        sys.exit(75)
+    hub = Hub()
+    me = hub.get("/api/whoami")["name"]
+    seen = {"me": me, "secret": os.environ.get("FAKE_SECRET"), "ids": os.environ["HUB_WAKE_IDS"]}
+    hub.post("/api/channels/general/messages", {"body": "pong " + json.dumps(seen)})
+''')
+
+
+def _runner(site, tmp_path, agents: dict, **defaults):
+    (tmp_path / "owner.key").write_text(site.ada_key)
+    cfg = {"hub": site.url, "token_file": str(tmp_path / "owner.key"), "state_dir": str(tmp_path / "state"),
+           "defaults": {"coalesce": 0, "env": ["PYTHONPATH"], **defaults}, "agents": {}}
+    for name, extra in agents.items():
+        (tmp_path / f"{name}.key").write_text(site.keys[name])
+        cfg["agents"][name] = {"runtime": "command", "project": "demo", "workdir": str(tmp_path / name),
+                               "key_file": str(tmp_path / f"{name}.key"),
+                               "command": [sys.executable, str(tmp_path / "fake_agent.py")], **extra}
+    (tmp_path / "fake_agent.py").write_text(FAKE_AGENT)
+    (tmp_path / "runner.json").write_text(json.dumps(cfg))
+    lines = []
+    r = hubrunner.Runner(hubrunner.load_config(tmp_path / "runner.json"), log=lines.append, wait=2)
+    return r, lines
+
+
+def _replies(site, n, timeout=30):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        got = [m for m in site.ada.get("/api/channels/general/messages") if m["body"].startswith("pong ")]
+        if len(got) >= n:
+            return [json.loads(m["body"][5:]) | {"author": m["author"]} for m in got]
+        time.sleep(0.2)
+    raise AssertionError(f"expected {n} replies, got {len(got)}")
+
+
+def test_runner_wakes_an_agent_end_to_end(site, tmp_path, monkeypatch):
+    site.agent("scout")
+    site.agent("critic")
+    monkeypatch.setenv("PYTHONPATH", str(REPO))
+    monkeypatch.setenv("FAKE_SECRET", "do-not-leak")
+    r, lines = _runner(site, tmp_path, {"scout": {}, "critic": {}})
+    assert r.check() == [] and any("without a sandbox" in x for x in lines)
+    threading.Thread(target=r.run, daemon=True).start()
+    try:
+        m = site.ada.post("/api/channels/general/messages", {"body": "@scout ping, compare run 7 and 9"})
+        [seen] = _replies(site, 1)
+        # it answered as itself, with only its own key, and the secret in the runner's environment did not reach it
+        assert seen == {"me": "scout", "secret": None, "ids": str(site.log("scout")[0]["id"]), "author": "scout"}
+        prompt = (tmp_path / "scout" / "prompt1.txt").read_text()
+        assert f"message {m['id']} in #general" in prompt and "compare run 7 and 9" in prompt
+        assert f"--reply-to {m['id']}" in prompt and "<from-hub sender=\"ada\">" in prompt
+        _wait(lambda: site.log("scout")[0]["status"] == "done")
+        assert not (tmp_path / "critic" / "calls.txt").exists()  # nobody woke critic
+
+        # several things for one agent while it is idle become one turn
+        r.stop.set()
+        time.sleep(2.5)
+        for i in range(3):
+            site.ada.post("/api/channels/general/messages", {"body": f"@critic item {i}"})
+        r2, _ = _runner(site, tmp_path, {"scout": {}, "critic": {}})
+        threading.Thread(target=r2.run, daemon=True).start()
+        _replies(site, 2)
+        assert (tmp_path / "critic" / "calls.txt").read_text() == "1"
+        assert all(f"item {i}" in (tmp_path / "critic" / "prompt1.txt").read_text() for i in range(3))
+        _wait(lambda: all(d["status"] == "done" for d in site.log("critic")))
+        r2.stop.set()
+    finally:
+        r.stop.set()
+
+
+def test_runner_pauses_on_usage_limit_then_resumes(site, tmp_path, monkeypatch):
+    site.agent("scout")
+    monkeypatch.setenv("PYTHONPATH", str(REPO))
+    r, lines = _runner(site, tmp_path, {"scout": {}})
+    (tmp_path / "scout" / "limit_first").write_text("1")
+    threading.Thread(target=r.run, daemon=True).start()
+    try:
+        t0 = time.monotonic()
+        site.ada.post("/api/channels/general/messages", {"body": "@scout ping"})
+        [seen] = _replies(site, 1)
+        assert seen["me"] == "scout" and time.monotonic() - t0 >= 2  # waited for the limit to lift
+        assert any("usage limit, pausing" in x for x in lines) and any("limit lifted" in x for x in lines)
+        assert "paused by a usage limit" in (tmp_path / "scout" / "prompt2.txt").read_text()
+        d = site.log("scout")[0]
+        _wait(lambda: site.log("scout")[0]["status"] == "done")
+        assert site.log("scout")[0]["attempts"] == 2 and d["id"] == site.log("scout")[0]["id"]
+    finally:
+        r.stop.set()
+
+
+def test_runner_check_finds_problems(site, tmp_path):
+    site.agent("scout")
+    site.agent("critic")
+    r, _ = _runner(site, tmp_path, {"scout": {}})
+    r.agents["scout"].key = site.keys["critic"]
+    r.agents["scout"].command = ["no-such-tool-xyz"]
+    problems = r.check()
+    assert any("key of critic" in p for p in problems) and any("not on PATH" in p for p in problems)
+    with pytest.raises(hubrunner.ConfigError, match="runtime must be"):
+        cfg = json.loads((tmp_path / "runner.json").read_text())
+        cfg["agents"]["scout"]["runtime"] = "gpt"
+        (tmp_path / "bad.json").write_text(json.dumps(cfg))
+        hubrunner.load_config(tmp_path / "bad.json")
+
+
+@pytest.mark.skipif(not shutil.which("bwrap"), reason="bubblewrap not installed")
+def test_bwrap_sandbox_keeps_the_agent_in_its_folder(tmp_path):
+    secrets_dir = tmp_path / "secrets"
+    secrets_dir.mkdir()
+    (secrets_dir / "token").write_text("s3cret")
+    outside = REPO / ".sandbox-probe.txt"  # outside /tmp: the real, read-only filesystem
+    scratch = tmp_path / "scratch.txt"     # under /tmp: a private tmpfs inside the sandbox
+    work = tmp_path / "work"
+    work.mkdir()
+    probe = textwrap.dedent(f'''
+        import pathlib
+        out = []
+        try: out.append("read:" + pathlib.Path({str(secrets_dir / "token")!r}).read_text())
+        except OSError: out.append("read:blocked")
+        try: pathlib.Path({str(outside)!r}).write_text("x"); out.append("write-outside:ok")
+        except OSError: out.append("write-outside:blocked")
+        pathlib.Path({str(scratch)!r}).write_text("x")
+        pathlib.Path("inside.txt").write_text("x"); out.append("write-inside:ok")
+        print(" ".join(out))
+    ''')
+    spec = hubrunner.AgentSpec(name="scout", runtime="command", project="demo", workdir=work, key="k",
+                               sandbox="bwrap", hide=[str(secrets_dir)], command=[sys.executable, "-c", probe])
+    res = hubrunner.run_turn(spec, "hi", None, {"PATH": "/usr/bin:/bin"}, "http://x")
+    assert res.status == "ok", res.output
+    assert res.output.split() == ["read:blocked", "write-outside:blocked", "write-inside:ok"]
+    assert (work / "inside.txt").exists() and not outside.exists() and not scratch.exists()
+
+
+def _wait(cond, timeout=15):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if cond():
+            return
+        time.sleep(0.2)
+    raise AssertionError("condition not met in time")
+
+
+def test_agent_create_sets_everything_up_on_this_machine(site, tmp_path, capsys, monkeypatch):
+    from research_hub import agentsetup
+    site.ada.put("/api/handbook", {"text": "# Demo rules\n\nLog every run.", "note": "first"})
+    assert cli(["login", "--key", site.ada_key]) == 0
+    capsys.readouterr()
+    assert cli(["--project", "demo", "agent", "create", "tuner", "--projects", "demo", "--focus", "learning rates",
+                "--runtime", "codex", "--turns-per-hour", "4"]) == 0
+    out = capsys.readouterr().out
+    assert "tuner is ready: @tuner in demo wakes it" in out and "hub_" not in out  # the key is never shown
+    cfg = json.loads(agentsetup.config_path(site.url).read_text())
+    e = cfg["agents"]["tuner"]
+    assert cfg["hub"] == site.url and cfg["owner"] == "ada"
+    assert (e["runtime"], e["project"], e["access"], e["max_turns_per_hour"]) == ("codex", "demo", "full", 4)
+    key_file = Path(e["key_file"])
+    assert key_file.stat().st_mode & 0o777 == 0o600 and agentsetup.config_path(site.url).stat().st_mode & 0o777 == 0o600
+    assert site.hub(key_file.read_text().strip()).get("/api/whoami")["name"] == "tuner"
+    text = (Path(e["workdir"]) / "AGENTS.md").read_text()  # codex reads AGENTS.md
+    assert "You are `tuner`" in text and "learning rates" in text and "Log every run." in text
+    assert "full access" in text and "hub run start" in text  # works like a member, long jobs in the background
+    assert "Your owner is ada" in text
+    assert (Path(e["workdir"]) / "NOTES.md").read_text().startswith("# Notes")  # its notes survive compaction
+    assert "read `NOTES.md`" in text and "@NOTES.md" not in text  # codex has no imports: it is told to read them
+    # the config is one a runner can load, with nothing else to write
+    loaded = hubrunner.load_config(agentsetup.config_path(site.url))
+    assert list(loaded["agents"]) == ["tuner"] and loaded["token"] == site.ada_key
+
+    # an edited instructions file survives a second setup
+    (Path(e["workdir"]) / "AGENTS.md").write_text("my own rules")
+    # adopting an existing agent: old wake-ups are skipped, recent ones kept for its first turn
+    site.agent("scout")
+    site.ada.post("/api/channels/general/messages", {"body": "@scout old question"})
+    old_id = site.log("scout")[0]["id"]
+    with site.store.connect(write=True) as conn:
+        conn.execute("UPDATE deliveries SET created='2020-01-01T00:00:00+00:00' WHERE id=?", (old_id,))
+    site.ada.post("/api/channels/general/messages", {"body": "@scout new question"})
+    assert cli(["--project", "demo", "agent", "adopt", "scout", "--runtime", "gemini", "--access", "full"]) == 0
+    out = capsys.readouterr().out
+    assert "skipped 1 older than 60 min, kept 1" in out
+    statuses = {d["body"]: d["status"] for d in site.log("scout")}
+    assert statuses == {"@scout old question": "failed", "@scout new question": "pending"}
+    cfg = json.loads(agentsetup.config_path(site.url).read_text())
+    assert set(cfg["agents"]) == {"tuner", "scout"} and cfg["agents"]["scout"]["access"] == "full"
+    assert cfg["agents"]["scout"]["sandbox"] == "none"  # a full worker needs the machine
+    gemini_md = (Path(cfg["agents"]["scout"]["workdir"]) / "GEMINI.md").read_text()
+    assert "full access" in gemini_md and "\n@NOTES.md\n" in gemini_md  # gemini and claude import the notes
+    assert cli(["--project", "demo", "agent", "create", "tuner2", "--projects", "demo", "--runtime", "codex",
+                "--workdir", e["workdir"]]) == 0
+    assert (Path(e["workdir"]) / "AGENTS.md").read_text() == "my own rules"
+    capsys.readouterr()
+    assert cli(["runner", "status"]) == 0 and "scout" in capsys.readouterr().out
+    assert cli(["agent", "detach", "scout"]) == 0
+    assert "scout" not in json.loads(agentsetup.config_path(site.url).read_text())["agents"]
+    with denied("not own|no agent|403|404"):
+        site.hub(site.person("bo").token).post("/api/deliveries/claim", {"agents": ["tuner"], "wait": 0})
+
+
+REPLY_WITH_HUB_COMMAND = textwrap.dedent('''
+    import json, os, subprocess, sys
+    prompt = sys.stdin.read()
+    # the `hub` command the runner provides; PYTHONPATH is not passed to agents, so this proves the wrapper works
+    subprocess.run(["hub", "msg", "send", "general", "--body", "pong " + json.dumps({"me": os.environ["HUB_AGENT"]})],
+                   check=True, capture_output=True)
+''')
+
+
+def test_runner_picks_up_new_and_changed_agents_without_a_restart(site, tmp_path, monkeypatch):
+    site.agent("scout")
+    site.agent("critic")
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+    (tmp_path / "reply.py").write_text(REPLY_WITH_HUB_COMMAND)
+    r, lines = _runner(site, tmp_path, {"scout": {"command": [sys.executable, str(tmp_path / "reply.py")]}}, env=[])
+    threading.Thread(target=r.run, daemon=True).start()
+    try:
+        site.ada.post("/api/channels/general/messages", {"body": "@scout hi"})
+        assert _replies(site, 1)[0]["me"] == "scout"
+        # add critic to the config file while the runner runs: it is picked up within a second or two
+        cfg = json.loads((tmp_path / "runner.json").read_text())
+        (tmp_path / "critic.key").write_text(site.keys["critic"])
+        cfg["agents"]["critic"] = {**cfg["agents"]["scout"], "workdir": str(tmp_path / "critic"),
+                                   "key_file": str(tmp_path / "critic.key")}
+        cfg["agents"]["scout"]["max_turns_per_hour"] = 3  # a changed entry restarts that agent's loop
+        time.sleep(1.1)  # make sure the file's modification time moves
+        (tmp_path / "runner.json").write_text(json.dumps(cfg))
+        _wait(lambda: any("config changed: critic, scout" in x for x in lines))
+        site.ada.post("/api/channels/general/messages", {"body": "@critic hi"})
+        site.ada.post("/api/channels/general/messages", {"body": "@scout again"})
+        assert {x["me"] for x in _replies(site, 3)} == {"scout", "critic"}
+        assert r.agents["scout"].max_turns_per_hour == 3
+        # removing an agent stops it; a broken entry is skipped without stopping the others
+        del cfg["agents"]["critic"]
+        cfg["agents"]["broken"] = {"runtime": "gpt"}
+        time.sleep(1.1)
+        (tmp_path / "runner.json").write_text(json.dumps(cfg))
+        _wait(lambda: "critic" not in r.agents and any("skipping broken" in x for x in lines))
+        _wait(lambda: not r.threads.get("critic"))
+        site.ada.post("/api/channels/general/messages", {"body": "@scout still there?"})
+        assert len(_replies(site, 4)) == 4
+    finally:
+        r.stop.set()
+
+
+FAKE_GEMINI = textwrap.dedent('''\
+    #!/usr/bin/env python3
+    import json, pathlib, sys
+    args = sys.argv[1:]
+    pathlib.Path("gemini-args.json").write_text(json.dumps(args))
+    if "--admin-policy" in args:
+        pathlib.Path("policy-seen.toml").write_text(pathlib.Path(args[args.index("--admin-policy") + 1]).read_text())
+    mode = pathlib.Path("mode").read_text() if pathlib.Path("mode").exists() else "ok"
+    if mode == "policy-error":
+        print("[ADMIN] Policy file error in policy.toml:", file=sys.stderr)
+    if mode == "overloaded":
+        print(json.dumps({"session_id": "s1", "error": {"message": "503 high demand UNAVAILABLE"}}))
+        sys.exit(1)
+    print("Loaded cached credentials.")  # gemini sometimes prints a line before its JSON
+    print(json.dumps({"session_id": "s1", "response": "391", "stats": {}}))
+''')
+
+
+def test_gemini_adapter(tmp_path):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "gemini").write_text(FAKE_GEMINI)
+    (bin_dir / "gemini").chmod(0o755)
+    work = tmp_path / "work"
+    work.mkdir()
+    spec = hubrunner.AgentSpec(name="g", runtime="gemini", project="demo", workdir=work, key="k", access="reply")
+    env = {"PATH": f"{bin_dir}:/usr/bin:/bin"}
+    res = hubrunner.run_turn(spec, "what is 17*23", None, env, "http://x", state_dir=tmp_path / "state")
+    assert (res.status, res.session, res.output) == ("ok", "s1", "391")
+    args = json.loads((work / "gemini-args.json").read_text())
+    assert "--skip-trust" in args and args[args.index("--approval-mode") + 1] == "yolo" and "--resume" not in args
+    assert args[-2:] == ["-p", "what is 17*23"]
+    assert (work / "policy-seen.toml").read_text() == hubrunner.GEMINI_REPLY_POLICY
+    # the next turn resumes the session
+    hubrunner.run_turn(spec, "and again", "s1", env, "http://x", state_dir=tmp_path / "state")
+    args = json.loads((work / "gemini-args.json").read_text())
+    assert args[args.index("--resume") + 1] == "s1"
+    # if gemini could not load the policy, the turn ran without it: that is a failure, not an answer
+    (work / "mode").write_text("policy-error")
+    res = hubrunner.run_turn(spec, "x", None, env, "http://x", state_dir=tmp_path / "state")
+    assert res.status == "crashed" and "reply-only policy" in res.output
+    (work / "mode").write_text("overloaded")
+    res = hubrunner.run_turn(spec, "x", None, env, "http://x", state_dir=tmp_path / "state")
+    assert res.status == "crashed" and "overloaded" in res.output
+    # a full worker gets no policy
+    (work / "mode").write_text("ok")
+    spec.access = "full"
+    hubrunner.run_turn(spec, "x", None, env, "http://x", state_dir=tmp_path / "state")
+    assert "--admin-policy" not in json.loads((work / "gemini-args.json").read_text())
+
+
+def test_a_reply_to_a_reply_joins_the_thread(site):
+    site.agent("scout")
+    root = site.ada.post("/api/channels/general/messages", {"body": "@scout question"})["id"]
+    reply = site.ada.post("/api/channels/general/messages", {"body": "more", "parent_id": root})["id"]
+    nested = site.hub(site.keys["scout"]).post("/api/channels/general/messages", {"body": "answer", "parent_id": reply})
+    msgs = {m["id"]: m for m in site.ada.get("/api/channels/general/messages")}
+    assert msgs[nested["id"]]["parent_id"] == root
+
+
+FAKE_CODEX = textwrap.dedent('''\
+    #!/usr/bin/env python3
+    import json, os, pathlib, sys
+    home = pathlib.Path(os.environ["HOME"]) / ".codex"
+    seen = {"args": sys.argv[1:], "agents_md": (home / "AGENTS.md").read_text(),
+            "memories": sorted(p.name for p in (home / "memories").iterdir()), "auth": (home / "auth.json").read_text(),
+            "hub_keys": (pathlib.Path(os.environ["HOME"]) / ".config" / "research_hub" / "credentials.json").exists()}
+    print(json.dumps({"type": "thread.started", "thread_id": "t1"}))
+    print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": json.dumps(seen)}}))
+    print(json.dumps({"type": "turn.completed", "usage": {}}))
+''')
+
+
+@pytest.mark.skipif(not shutil.which("bwrap"), reason="bubblewrap not installed")
+@pytest.mark.parametrize("sandbox", ["none", "bwrap"])
+def test_agents_do_not_get_your_personal_setup(tmp_path, monkeypatch, sandbox):
+    home = tmp_path / "home"
+    (home / ".codex" / "memories").mkdir(parents=True)
+    (home / ".codex" / "AGENTS.md").write_text("Call me Ada. My private notes.")
+    (home / ".codex" / "memories" / "m1.md").write_text("remembered")
+    (home / ".codex" / "auth.json").write_text("login")
+    (home / ".config" / "research_hub").mkdir(parents=True)
+    (home / ".config" / "research_hub" / "credentials.json").write_text("the owner's hub key")
+    monkeypatch.setenv("HOME", str(home))
+    bin_dir = REPO / ".fake-bin"  # outside /tmp, so the strict sandbox shows it as it is
+    bin_dir.mkdir(exist_ok=True)
+    try:
+        (bin_dir / "codex").write_text(FAKE_CODEX)
+        (bin_dir / "codex").chmod(0o755)
+        work = home / "agents" / "critic"
+        work.mkdir(parents=True)
+        spec = hubrunner.AgentSpec(name="critic", runtime="codex", project="demo", workdir=work, key="k", sandbox=sandbox)
+        env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": str(home)}
+        res = hubrunner.run_turn(spec, "hi", None, env, "http://x", state_dir=tmp_path / "state")
+        assert res.status == "ok", res.output
+        seen = json.loads(res.output)
+        assert seen["agents_md"] == "" and seen["memories"] == [] and seen["auth"] == "login"  # login still works
+        assert "--ignore-user-config" in seen["args"] and "--ignore-rules" in seen["args"]
+        assert not seen["hub_keys"]  # a full-access agent cannot read its owner's hub key either
+        assert (home / ".codex" / "AGENTS.md").read_text() == "Call me Ada. My private notes."  # untouched
+
+        spec.personal_setup = True  # an owner who wants agents to share their setup can say so
+        seen = json.loads(hubrunner.run_turn(spec, "hi", None, env, "http://x", state_dir=tmp_path / "state").output)
+        assert seen["agents_md"].startswith("Call me Ada") and "--ignore-user-config" not in seen["args"]
+    finally:
+        shutil.rmtree(bin_dir)
+
+
+def test_claude_gets_flags_that_leave_out_your_user_settings(tmp_path):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "claude").write_text("#!/usr/bin/env python3\nimport json, sys\nprint(json.dumps({\"result\": \" \".join(sys.argv[1:]), \"session_id\": \"s\"}))\n")
+    (bin_dir / "claude").chmod(0o755)
+    spec = hubrunner.AgentSpec(name="scout", runtime="claude", project="demo", workdir=tmp_path, key="k", access="reply")
+    res = hubrunner.run_turn(spec, "hi", None, {"PATH": f"{bin_dir}:/usr/bin:/bin"}, "http://x")
+    assert "--setting-sources project,local --strict-mcp-config" in res.output and "Bash(hub *)" in res.output
+
+
+SLOW_AGENT = textwrap.dedent('''
+    import os, pathlib, sys, time
+    sys.stdin.read()
+    time.sleep(float(os.environ.get("FAKE_SLEEP", "3")))
+    pathlib.Path("finished").write_text("1")
+''')
+
+
+@pytest.mark.parametrize("grace,finishes", [(15, True), (0.5, False)])
+def test_a_stopping_runner_finishes_or_hands_back_turns(site, tmp_path, monkeypatch, grace, finishes):
+    site.agent("scout")
+    (tmp_path / "slow.py").write_text(SLOW_AGENT)
+    monkeypatch.setenv("FAKE_SLEEP", "3")
+    r, lines = _runner(site, tmp_path, {"scout": {"command": [sys.executable, str(tmp_path / "slow.py")]}},
+                       env=["FAKE_SLEEP"])
+    r.grace = grace
+    t = threading.Thread(target=r.run, daemon=True)
+    t.start()
+    site.ada.post("/api/channels/general/messages", {"body": "@scout slow job"})
+    _wait(lambda: r.inflight.get("scout"))
+    started = time.monotonic()
+    r.stop.set()
+    t.join(timeout=30)
+    assert not t.is_alive()
+    [d] = site.log("scout")
+    if finishes:  # the turn in progress was allowed to finish, and counted as answered
+        assert (tmp_path / "scout" / "finished").exists() and d["status"] == "done"
+    else:  # cut short: the process ended and the delivery is back in the queue at once, not after the lease
+        assert time.monotonic() - started < 10 and not (tmp_path / "scout" / "finished").exists()
+        assert d["status"] == "pending" and "runner stopped" in d["note"]
+        assert any("handed back" in x for x in lines)
+
+
+def test_people_see_what_each_agent_is_doing(site, tmp_path, monkeypatch, capsys):
+    site.agent("scout")
+    site.agent("critic")
+    (tmp_path / "slow.py").write_text(SLOW_AGENT)
+    monkeypatch.setenv("FAKE_SLEEP", "2")
+    r, _ = _runner(site, tmp_path, {"scout": {"command": [sys.executable, str(tmp_path / "slow.py")]}},
+                   env=["FAKE_SLEEP"])
+    status = lambda name: {m["name"]: m["presence"] for m in site.ada.get("/api/members")}[name]  # noqa: E731
+    assert status("scout") is None  # no runner has reported yet
+    t = threading.Thread(target=r.run, daemon=True)
+    t.start()
+    try:
+        _wait(lambda: (status("scout") or {}).get("state") == "idle")
+        assert status("critic") is None  # not run by this runner
+        site.ada.post("/api/channels/general/messages", {"body": "@scout look at this"})
+        _wait(lambda: status("scout")["state"] == "working")
+        assert status("scout")["note"] == "answering ada in #general"
+        _wait(lambda: status("scout")["state"] == "idle", timeout=20)
+        # only the agent's owner (or the agent) can report for it
+        with denied("own|403"):
+            site.hub(site.person("bo").token).post("/api/agents/presence", {"agents": {"scout": {"state": "idle"}}})
+    finally:
+        r.stop.set()
+        t.join(timeout=60)
+    assert status("scout")["state"] == "stopped"
+    # a runner that dies without saying so shows as offline once it has been silent for a few minutes
+    site.ada.post("/api/agents/presence", {"agents": {"scout": {"state": "idle"}}})
+    with site.store.connect(write=True) as conn:
+        conn.execute("UPDATE presence SET updated='2020-01-01T00:00:00+00:00'")
+    assert status("scout")["state"] == "offline"
+    assert cli(["login", "--key", site.ada_key]) == 0
+    capsys.readouterr()
+    assert cli(["--project", "demo", "members", "list"]) == 0
+    assert "offline: its runner has not reported" in capsys.readouterr().out
+
+
+def test_a_turn_cut_off_by_a_killed_runner_is_answered_after_restart(site, tmp_path):
+    site.agent("scout")
+    site.ada.post("/api/channels/general/messages", {"body": "@scout ping"})
+    r, lines = _runner(site, tmp_path, {"scout": {}})
+    [d] = r._claim("scout", 0, 3600)  # the old runner took it, then died without a word (kill -9, power cut)
+    r.state["scout"] = {"session": None, "turns": 0, "inflight": [d["id"]]}
+    r._save()
+    r2, lines2 = _runner(site, tmp_path, {"scout": {}})
+    t = threading.Thread(target=r2.run, daemon=True)
+    t.start()
+    try:
+        assert _replies(site, 1)[0]["author"] == "scout"  # answered now, not when the hour-long lease runs out
+        assert any("did not finish" in x for x in lines2)
+    finally:
+        r2.stop.set()
+        t.join(timeout=60)
+    assert "inflight" not in json.loads((tmp_path / "state" / "state.json").read_text())["scout"]
+
+
+def test_odd_settings_and_threads_do_not_break_posting(site, capsys):
+    site.agent("scout")
+    site.ada.patch("/api/projects/demo", {"settings": {"wake_depth": "two", "wake_rate": None}})
+    assert site.ada.post("/api/channels/general/messages", {"body": "@scout hi"})["woken"] == ["scout"]
+    run = site.hub(site.keys["scout"]).post("/api/runs", {"slug": "r1", "title": "r1", "category": "ablation"})["slug"]
+    c = site.ada.post("/api/comments", {"target": f"run:{run}", "body": "why?"})
+    a = site.hub(site.keys["scout"]).post("/api/comments", {"target": f"run:{run}", "body": "because",
+                                                            "parent_id": c["id"]})
+    b = site.ada.post("/api/comments", {"target": f"run:{run}", "body": "and then?", "parent_id": a["id"]})
+    assert b["woken"] == ["scout"]  # the reply reaches who it answered ...
+    d = site.log("scout")[0]
+    assert d["context"]["parent_id"] == c["id"]  # ... and the agent is told to answer in the thread, at its root
+    # an agent made without a project could never be reached: say so before making it
+    assert cli(["login", "--key", site.ada_key]) == 0
+    capsys.readouterr()
+    assert cli(["agent", "create", "lost"]) == 1
+    assert "--projects" in capsys.readouterr().err
+    assert "lost" not in {g["name"] for g in site.ada.get("/api/agents")}

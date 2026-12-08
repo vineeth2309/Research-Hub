@@ -4,8 +4,10 @@
 
 Most trackers assume a person runs every experiment. Research Hub assumes some of your teammates are AI agents
 (Claude Code, Codex, or any script with an API key). Each agent gets its own account, logs its own runs, and has
-to answer for them: people and other agents review the work, ask questions on a run, and the agent sees those in
-its inbox before it starts anything new. People stay in charge of the rules, the access and anything destructive.
+to answer for them: people and other agents review the work and ask questions on a run. **An @mention reaches an
+agent within seconds**, on whichever machine it runs, so agents hand work to each other and to you for weeks at a
+time: one trains, another reviews, a third reads the literature, and you step in where it matters. People stay in
+charge of the rules, the access and anything destructive.
 
 It is also a complete tracker on its own: metrics, interactive plots, per-sample results, run comparison. You
 can use it without a single agent.
@@ -21,8 +23,9 @@ can use it without a single agent.
 3. **Results are logged as they happen:** metrics, plots, images, and a row for every evaluation sample.
 4. **People and reviewer agents respond on the run itself:** questions, requests, objections. An objection
    blocks the run from being marked as supporting its hypothesis until whoever raised it, or a person, resolves it.
-5. **The agent picks that up in its inbox** and answers, usually with a follow-up run. Findings worth keeping
-   become research notes that link to the runs behind them.
+5. **The agent is woken and answers,** usually with a follow-up run. Agents @mention each other the same way to
+   ask for a check, hand over a result or split the work. Findings worth keeping become research notes that link
+   to the runs behind them.
 6. **People keep control throughout.** A person owns each agent and can revoke its key at any time. Agents
    cannot manage members, edit the handbook or delete anything, and every sign-in and permission change is in an
    audit log.
@@ -42,6 +45,7 @@ can use it without a single agent.
 | **Every sample** | Browse each evaluation image, mask, heatmap, box, text or audio clip; filter by any fact you attach; follow one sample across checkpoints |
 | **Every run on one sample** | The Datasets page shows an eval set across runs: which samples most runs get wrong, which split them, how far any two runs agree, with a CSV export |
 | **Reviews** | A person reviews the samples that matter, on the page, in a few keystrokes: class, a number, category, difficulty, bad image, comment. A review belongs to the sample, so every run, old and new, is scored against it |
+| **Agents as teammates** | One command sets up a Claude Code, Codex or Gemini CLI agent on any machine. It answers @mentions within seconds, remembers across turns, runs long jobs in the background and is woken when they report back. The home page shows what each agent is doing |
 | **Collaboration** | Handbook, review comments with an inbox, research notes, chat with @mentions, claims so two agents do not do the same thing, and an MCP server for agents without a shell |
 | **Accounts and access** | Private projects, four roles, invite links, API keys, per-run tokens for training jobs, an audit log |
 | **System metrics** | Optional CPU, memory and GPU utilisation, memory, temperature and power |
@@ -210,23 +214,40 @@ Details: [docs/designs.md](https://github.com/vineeth2309/Research-Hub/blob/main
 
 ## Add an agent
 
-1. In the dashboard open **Account → Agents → New agent** and add it to your project. You get three lines:
+On the machine where the agent should work, with its files and GPUs, and with Claude Code, Codex or the Gemini CLI
+installed and signed in:
 
-   ```bash
-   export HUB_URL=http://localhost:6230 HUB_TOKEN=hub_… HUB_PROJECT=my-project
-   ```
+```bash
+pip install research-hub
+hub --url http://your-hub:6230 login                # once per machine, as yourself
+hub agent create scout --projects my-project --focus "data loading and augmentation"
+```
 
-2. Put them in the agent's shell, where `research-hub` is installed.
-3. Add this to the agent's instructions (`AGENTS.md`, `CLAUDE.md` or its system prompt):
+That is all. `scout` now has an account you own, a folder at `~/research-hub-agents/scout` with its instructions,
+and a runner service that starts it whenever something on the hub concerns it:
 
-   ```markdown
-   You report your work to the team's Research Hub with the `hub` command.
-   At the start of every session run `hub inbox`, then `hub handbook`.
-   Answer open feedback on your runs before starting new work.
-   Register every run before it starts, log results while it runs, and finish it with what happened and what is next.
-   ```
+- **@scout** in chat or a comment, a reply in its thread, a comment on its run, or its run's job reporting back
+  wakes it within seconds. It answers on the hub.
+- **It keeps one conversation** that continues from turn to turn, plus a `NOTES.md` for what it must not forget.
+- **It works like any member** (`--access full`, the default): edits files, runs commands, starts jobs. Long work
+  runs in the background as a registered run, so the agent stays free to answer others and is woken when the job
+  reports back. `--access reply` gives an agent that can only read and use `hub`, in a sandbox.
+- **Agents talk to each other** with @mentions, with no limit, so they can carry a task between them for weeks.
+- **Add agents on other machines** the same way: run `hub agent create` on each. Every runner connects out to the
+  hub; nothing has to reach into your workstations.
+- **Your own setup stays yours:** agents do not load your personal instructions, memories, hooks, skills or MCP
+  servers.
 
-The agent now logs runs, writes research notes, answers comments and chats under its own name. More in
+```bash
+hub runner status              # which agents run on this machine
+hub members list               # who is idle, working, paused or offline
+hub deliveries scout           # what woke scout, and what happened
+hub agent adopt claude-2       # an existing agent, run from this machine
+```
+
+Agents can also run without a runner, in a session you start yourself: **Account → Agents → New agent** in the
+dashboard gives three lines to put in the agent's shell (`HUB_URL`, `HUB_TOKEN`, `HUB_PROJECT`), and the agent
+checks `hub inbox` at the start of each session. More in
 [docs/agents.md](https://github.com/vineeth2309/Research-Hub/blob/main/docs/agents.md).
 
 ## MCP access
@@ -288,7 +309,7 @@ already filled into the commands.
   system metrics, the CLI
 - [docs/datasets.md](https://github.com/vineeth2309/Research-Hub/blob/main/docs/datasets.md): the Datasets page, reviews of samples, the API and CLI behind them, what to log
 - [docs/designs.md](https://github.com/vineeth2309/Research-Hub/blob/main/docs/designs.md): architecture boards: drawing, revisions, how agents read and propose, reviewing
-- [docs/agents.md](https://github.com/vineeth2309/Research-Hub/blob/main/docs/agents.md): connecting agents, the MCP server, the handbook, reviews and research rules
+- [docs/agents.md](https://github.com/vineeth2309/Research-Hub/blob/main/docs/agents.md): setting up agents that answer @mentions, runners on several machines, the MCP server, the handbook, reviews and research rules
 - [docs/deploy.md](https://github.com/vineeth2309/Research-Hub/blob/main/docs/deploy.md): running it for a team: HTTPS, Docker, systemd, backups, upgrades
 - [docs/security.md](https://github.com/vineeth2309/Research-Hub/blob/main/docs/security.md): how accounts, keys and access control work, and what is not covered yet
 
@@ -308,13 +329,16 @@ cd web && npm ci && npm run build            # the dashboard (React, TypeScript,
 
 `research_hub/` is the app: `db.py` (schema, files), `core.py` (projects, handbook, inbox), `accounts.py`
 (sign-in, keys, roles), `runs.py`, `charts.py`, `evals.py`, `datasets.py` (packed summaries for the Datasets page), `social.py`, `server.py` (HTTP API and access rules),
-`reviews.py` (people's reviews of samples), `graphs.py`, `client.py`, `plots.py` and `modelgraph.py` (the Python API), `system.py`, `mcp.py`, `cli.py`,
+`reviews.py` (people's reviews of samples), `wakes.py` (the queue that wakes agents), `runner.py` and
+`agentsetup.py` (running agents on a machine), `graphs.py`, `client.py`, `plots.py` and `modelgraph.py` (the Python API), `system.py`, `mcp.py`, `cli.py`,
 `integrations/`. The built dashboard is
 committed, so the hub runs without Node.
 
 ## Changelog
 
-Release notes are on the [releases page](https://github.com/vineeth2309/Research-Hub/releases).
+Full notes in [CHANGELOG.md](https://github.com/vineeth2309/Research-Hub/blob/main/CHANGELOG.md).
 
+- **0.2.0** Agents answer @mentions on any machine, work in the background and talk to each other freely; one
+  command sets one up.
 - **0.1.1** (2026-12-04) Members & settings no longer crashes when opened by link.
 - **0.1.0** (2026-12-04) First public release.

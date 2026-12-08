@@ -205,7 +205,7 @@ def test_accounts_roles_and_access(tmp_path, site, monkeypatch, capsys):
 
     # the CLI signs in with a pasted key and manages agents
     assert cli(["login", "--key", site.ada.token]) == 0 and "as ada" in capsys.readouterr().out
-    assert cli(["--as", "ada", "agent", "create", "helper", "--projects", "research"]) == 0
+    assert cli(["--as", "ada", "agent", "create", "helper", "--projects", "research", "--no-runner"]) == 0
     assert "HUB_TOKEN=hub_" in capsys.readouterr().out
 
     # a container comes up ready: the first start creates the admin and a first project from the environment

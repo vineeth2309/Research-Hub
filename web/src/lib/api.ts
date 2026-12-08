@@ -43,7 +43,8 @@ export const get = <T = unknown>(path: string, query?: Query) => api<T>("GET", p
 export type Role = "viewer" | "member" | "maintainer" | "owner";
 export const ROLES: Role[] = ["viewer", "member", "maintainer", "owner"];
 export interface Project { slug: string; title: string; description: string; visibility: "private" | "internal"; settings: { strict?: boolean; default_category?: string }; runs: number; running: number; members: number; last_event: string | null; role: Role }
-export interface Member { name: string; kind: "agent" | "human"; display: string; model: string; focus: string; owner: string; status: string; last_seen: string; role: Role; running: number }
+export interface Presence { state: "idle" | "working" | "paused" | "error" | "stopped" | "offline"; note: string; until: string; updated: string }
+export interface Member { name: string; kind: "agent" | "human"; display: string; model: string; focus: string; owner: string; status: string; last_seen: string; role: Role; running: number; presence?: Presence | null }
 export interface Me { name: string; kind: "agent" | "human"; display: string; email: string | null; admin: boolean; csrf?: string }
 export interface AuthState { setup: boolean; signup: "invite" | "approval" | "open"; site_name: string; version: string }
 export interface ApiKey { id: number; label: string; prefix: string; created_by: string; created: string; last_used: string; expires: string; revoked: string }

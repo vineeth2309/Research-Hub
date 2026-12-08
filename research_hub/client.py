@@ -73,6 +73,14 @@ def save_token(url: str, name: str, token: str) -> Path:
     return CRED_PATH
 
 
+def default_url() -> str:
+    """$HUB_URL, else the one hub this machine has signed in to, else a hub on this machine."""
+    if os.environ.get("HUB_URL"):
+        return os.environ["HUB_URL"].rstrip("/")
+    saved = list(_load_creds())
+    return (saved[0] if len(saved) == 1 else DEFAULT_URL).rstrip("/")
+
+
 def resolve_token(url: str, name: str | None = None) -> str | None:
     """HUB_TOKEN wins; otherwise the saved token for HUB_AGENT (or the only saved identity) at this URL."""
     if os.environ.get("HUB_TOKEN"):
@@ -88,7 +96,7 @@ class Hub:
     """Thin JSON client. ``project`` is sent on every call so project-scoped routes need no query parameter."""
 
     def __init__(self, url: str | None = None, token: str | None = None, project: str | None = None, timeout=30):
-        self.url = (url or os.environ.get("HUB_URL") or DEFAULT_URL).rstrip("/")
+        self.url = (url or default_url()).rstrip("/")
         self.token = token or resolve_token(self.url)
         self.project = project or os.environ.get("HUB_PROJECT")
         self.timeout = timeout
@@ -308,7 +316,7 @@ def _replay(hub: Hub, spool: Path) -> int:
 
 def sync(url: str | None = None) -> dict[str, int]:
     """Send every saved call for runs logged to this hub (``hub sync``). Returns {run: calls still waiting}."""
-    url = (url or os.environ.get("HUB_URL") or DEFAULT_URL).rstrip("/")
+    url = (url or default_url()).rstrip("/")
     out = {}
     for meta in sorted(SPOOL_DIR.glob("*/hub.json")):
         where = json.loads(meta.read_text())

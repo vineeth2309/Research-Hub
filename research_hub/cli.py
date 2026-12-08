@@ -7,13 +7,16 @@ import csv
 import getpass
 import json
 import os
+import shutil
 import socket
+import subprocess
 import sys
+import time
 import urllib.request
 from pathlib import Path
 
 from . import __version__
-from .client import Hub, HubRequestError, git_provenance, log_eval, resolve_token, save_token, sync
+from .client import Hub, HubRequestError, default_url, git_provenance, log_eval, resolve_token, save_token, sync
 from .core import HubError
 
 DEFAULT_HOME = os.environ.get("HUB_HOME", "~/.research_hub")
@@ -207,10 +210,55 @@ def cmd_login(a, hub):
     print(f"Signed in to {hub.url} as {me['name']} ({me['kind']}). Key saved to {path}.")
 
 
+def _setup_here(a, hub, name, key, project) -> int:
+    from . import agentsetup
+    if not project:
+        print("hub: name the agent's project with --projects (or --project)", file=sys.stderr)
+        return 1
+    for line in agentsetup.setup_local(hub, name, key, project, runtime=a.runtime, focus=a.focus or "",
+                                       access=a.access, workdir=a.workdir, model=a.cli_model,
+                                       max_turns_per_hour=a.turns_per_hour):
+        print(line)
+    print(f"\n{name} is ready: @{name} in {project} wakes it.")
+    return 0
+
+
 def cmd_agent(a, hub):
     if a.sub == "create":
-        res = hub.post("/api/agents", {"name": a.name, "model": a.model, "focus": a.focus,
-                                       "projects": [p for p in (a.projects or "").split(",") if p]})
+        projects = [p for p in (a.projects or "").split(",") if p] or ([hub.project] if hub.project else [])
+        if not projects and not a.no_runner:
+            print("hub: name the agent's project with --projects", file=sys.stderr)
+            return 1
+        res = hub.post("/api/agents", {"name": a.name, "model": a.model or a.runtime, "focus": a.focus,
+                                       "projects": projects})
+        if not a.no_runner:
+            print(f"Created agent {a.name}.")
+            return _setup_here(a, hub, a.name, res["key"], (projects or [hub.project])[0])
+    elif a.sub == "adopt":
+        from . import agentsetup
+        mine = {g["name"]: g for g in hub.get("/api/agents")}
+        if a.name not in mine:
+            print(f"hub: you do not own an agent called {a.name}", file=sys.stderr)
+            return 1
+        project = a.project_for or hub.project or (mine[a.name]["projects"] or [None])[0]
+        if project and project not in mine[a.name]["projects"]:
+            print(f"hub: {a.name} is not a member of {project}; add it there first", file=sys.stderr)
+            return 1
+        a.focus = mine[a.name].get("focus") or ""
+        key = hub.post("/api/keys", {"participant": a.name, "label": agentsetup.default_label()})["key"]
+        dropped, kept = agentsetup.clear_backlog(hub, a.name, older_than=a.keep_recent * 60)
+        if dropped or kept:
+            print(f"Wake-ups queued before now: skipped {dropped} older than {a.keep_recent} min, kept {kept}.")
+        return _setup_here(a, hub, a.name, key, project)
+    elif a.sub == "detach":
+        from . import agentsetup
+        me = hub.get("/api/whoami")
+        if agentsetup.detach_local(hub.url, me["name"], a.name):
+            print(f"{a.name} no longer runs on this machine (its folder is kept). Its runner key still works on the "
+                  "hub; revoke it on the agent's page if this machine should lose access.")
+        else:
+            print(f"{a.name} was not set up on this machine.")
+        return 0
     elif a.sub == "key":
         res = hub.post("/api/keys", {"participant": a.name, "label": a.label or "cli"})
     else:
@@ -233,7 +281,10 @@ def cmd_members(a, hub):
         print(f"Invite link ({a.role} of {hub.project}, valid {a.days} days):\n  {hub.url}/#/signup?invite={res['token']}")
     else:
         for m in hub.get("/api/members"):
-            print(f"{m['kind']:<6} {m['name']:<24} {m['role']:<11} {m['model'] or m['display'] or ''}")
+            pr = m.get("presence") or {}
+            now = (pr.get("state", "") + (f": {pr['note']}" if pr.get("note") else "")
+                   + (f" (until {pr['until']})" if pr.get("until") else ""))
+            print(f"{m['kind']:<6} {m['name']:<24} {m['role']:<11} {m['model'] or m['display'] or '':<20} {now}".rstrip())
 
 
 def cmd_project_list(a, hub):
@@ -569,6 +620,54 @@ def cmd_msg_read(a, hub):
         print(f"[{m['id']}] {m['created']} {m['author']}{thread}: {m['body']}")
 
 
+def cmd_wake(a, hub):
+    _out(hub.post("/api/wake", {"agent": a.agent_name, "note": a.note or "", "project": hub.project}))
+
+
+def cmd_deliveries(a, hub):
+    for d in hub.get("/api/deliveries", agents=",".join(a.agents), limit=a.limit):
+        note = f"  ({d['note']})" if d["note"] else ""
+        print(f"[{d['id']}] {d['created']} {d['participant']:<16} {d['kind']:<8} {d['status']:<8} "
+              f"from {d['sender']} {d['ref']}{note}")
+
+
+def cmd_runner(a):
+    from . import agentsetup
+    from .runner import ConfigError, Runner, load_config
+    config = a.config or agentsetup.config_path(a.url or default_url())
+    if a.sub == "status":
+        try:
+            cfg = json.loads(Path(config).read_text())
+        except OSError:
+            print(f"No runner set up here for that hub ({config}). `hub agent create` or `hub agent adopt` sets one up.")
+            return 0
+        name = agentsetup.service_name(cfg["hub"])
+        state = subprocess.run(["systemctl", "--user", "is-active", name], capture_output=True, text=True
+                               ).stdout.strip() if shutil.which("systemctl") else "unknown"
+        print(f"runner for {cfg['hub']}: service {name} {state}\nconfig {config}")
+        for n, e in sorted(cfg.get("agents", {}).items()):
+            print(f"  {n:<24} {e['runtime']:<7} {e.get('access', 'full'):<6} {e['project']:<20} {e['workdir']}")
+        return 0
+    try:
+        runner = Runner(load_config(config, lenient=getattr(a, "anyway", False)),
+                        log=lambda m: print(time.strftime("%H:%M:%S"), m, flush=True))
+    except (ConfigError, OSError, ValueError) as e:
+        print(f"hub runner: {e}", file=sys.stderr)
+        return 1
+    problems = runner.check()
+    for p in problems:
+        print(f"problem: {p}", file=sys.stderr)
+    if a.sub == "check":
+        if not problems:
+            print(f"ready: {len(runner.agents)} agent(s): {', '.join(runner.agents)}")
+        return 1 if problems else 0
+    if problems and not getattr(a, "anyway", False):
+        print("hub runner: fix these first, or pass --anyway", file=sys.stderr)
+        return 1
+    runner.run()
+    return 0
+
+
 def cmd_mcp(a, hub):
     from .mcp import serve
     serve(hub)
@@ -654,11 +753,32 @@ def build_parser():
     s.set_defaults(fn=cmd_login)
     agent = sub.add_parser("agent", help="service accounts for AI agents (you own the ones you create)")
     ags = agent.add_subparsers(dest="sub", required=True)
-    s = ags.add_parser("create", help="create an agent and print its API key")
+    s = ags.add_parser("create", help="create an agent and set it up on this machine, so @mentions wake it")
     s.add_argument("name")
-    s.add_argument("--model", default="")
+    s.add_argument("--model", default="", help="shown on the hub, e.g. which model it is (default: the runtime)")
     s.add_argument("--focus", default="", help="what this agent works on")
     s.add_argument("--projects", help="projects to add it to as a member, comma-separated (you must be a maintainer)")
+    s.add_argument("--no-runner", action="store_true",
+                   help="only create the account and print its key (the agent runs somewhere else)")
+    setup_args = [s]
+    s = ags.add_parser("adopt", help="set up an agent you already own on this machine, so @mentions wake it")
+    s.add_argument("name")
+    s.add_argument("--project", dest="project_for", help="its project here (default: its first project)")
+    s.add_argument("--keep-recent", type=int, default=60, metavar="MIN",
+                   help="wake-ups queued before now: answer those from the last MIN minutes, skip older ones")
+    setup_args.append(s)
+    for s in setup_args:
+        s.add_argument("--runtime", choices=["claude", "codex", "gemini"], default="claude",
+                       help="the agent tool that answers (default claude)")
+        s.add_argument("--access", choices=["full", "reply"], default="full",
+                       help="full: works like any member, edits files, runs commands, starts jobs (default); "
+                            "reply: may only read and answer")
+        s.add_argument("--workdir", help="its folder (default ~/research-hub-agents/NAME)")
+        s.add_argument("--cli-model", default="", help="model passed to the tool, e.g. opus or gemini-3.5-flash-lite")
+        s.add_argument("--turns-per-hour", type=int, default=0,
+                       help="most turns it may take in an hour (default 0: no cap; usage limits still pause it)")
+    s = ags.add_parser("detach", help="stop running an agent on this machine")
+    s.add_argument("name")
     s = ags.add_parser("key", help="issue another API key for an agent you own")
     s.add_argument("name")
     s.add_argument("--label")
@@ -907,6 +1027,24 @@ def build_parser():
     s.set_defaults(fn=cmd_review_list)
     sub.add_parser("mcp", help="serve the hub to an agent as MCP tools over stdio (for agents without a shell)"
                    ).set_defaults(fn=cmd_mcp)
+    s = sub.add_parser("wake", help="wake an agent you own (or any agent in a project you maintain)")
+    s.add_argument("agent_name", metavar="agent")
+    s.add_argument("--note", help="what you want it to look at")
+    s.set_defaults(fn=cmd_wake)
+    s = sub.add_parser("deliveries", help="what woke your agents recently, and what happened")
+    s.add_argument("agents", nargs="+")
+    s.add_argument("--limit", type=int, default=30)
+    s.set_defaults(fn=cmd_deliveries)
+    runner = sub.add_parser("runner", help="wake the agents on this machine when the hub has something for them"
+                            ).add_subparsers(dest="sub", required=True)
+    for name, text in (("run", "run until stopped"), ("check", "check the config, keys and tools, then exit"),
+                       ("status", "which agents run here, and whether the runner service is up")):
+        s = runner.add_parser(name, help=text)
+        s.add_argument("config", nargs="?", help="runner config, .toml (Python 3.11+) or .json "
+                       "(default: the one `hub agent create` writes for --url / $HUB_URL)")
+        if name == "run":
+            s.add_argument("--anyway", action="store_true", help="start even if the check finds problems")
+        s.set_defaults(fn=cmd_runner, local=True)
     design = sub.add_parser("design", help="architecture boards: boxes, groups and arrows, with revisions and proposals")
     ds = design.add_subparsers(dest="sub", required=True)
     ds.add_parser("list")

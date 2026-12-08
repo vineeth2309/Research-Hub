@@ -120,9 +120,14 @@ class Social:
         with self.connect(write=True) as conn:
             owner = self._owner_of(conn, target)
             project = self._project_of(conn, target)
-            if parent_id is not None and not conn.execute("SELECT 1 FROM comments WHERE id=? AND target=?",
-                                                          (int(parent_id), target)).fetchone():
-                raise NotFound(f"parent comment {parent_id} is not on {target}")
+            reply_to, root = parent_id, None
+            if parent_id is not None:
+                parent = conn.execute("SELECT id, parent_id FROM comments WHERE id=? AND target=?",
+                                      (int(parent_id), target)).fetchone()
+                if not parent:
+                    raise NotFound(f"parent comment {parent_id} is not on {target}")
+                root = parent["parent_id"] or parent["id"]  # a reply to a reply joins the thread
+            parent_id = root
             ts = now()
             cur = conn.execute(
                 "INSERT INTO comments(target,author,kind,anchor,body,status,parent_id,created,updated) "
@@ -130,7 +135,9 @@ class Social:
                 (target, actor["name"], kind, (anchor or "")[:200], body, "open", parent_id, ts, ts))
             self._index(conn, f"comment:{cur.lastrowid}", project, "comment", f"{kind} on {target}", body)
             self._event(conn, actor["name"], "comment.create", target, f"{kind} to {owner}: {body}", project)
-            return {"id": cur.lastrowid, "target": target, "owner": owner}
+            woken = self._wakes_for_comment(conn, project, target, cur.lastrowid, actor["name"], body, kind, owner,
+                                            reply_to, root)
+            return {"id": cur.lastrowid, "target": target, "owner": owner, "woken": woken}
 
     def list_comments(self, project, status=None, from_kind=None, to=None, limit=50, offset=0) -> dict:
         """Top-level comments with replies. status: open|acknowledged|resolved|answered (not open).
@@ -215,9 +222,12 @@ class Social:
         with self.connect(write=True) as conn:
             if not conn.execute("SELECT 1 FROM channels WHERE project=? AND slug=?", (project, channel)).fetchone():
                 raise NotFound(f"channel {channel!r} does not exist in {project}")
-            if parent_id is not None and not conn.execute(
-                    "SELECT 1 FROM messages WHERE id=? AND project=? AND channel=?", (int(parent_id), project, channel)).fetchone():
-                raise NotFound(f"message {parent_id} is not in #{channel}")
+            if parent_id is not None:  # threads are one level deep: a reply to a reply joins the same thread
+                parent = conn.execute("SELECT COALESCE(parent_id, id) FROM messages WHERE id=? AND project=? AND "
+                                      "channel=?", (int(parent_id), project, channel)).fetchone()
+                if not parent:
+                    raise NotFound(f"message {parent_id} is not in #{channel}")
+                parent_id = parent[0]
             cur = conn.execute("INSERT INTO messages(project,channel,parent_id,author,body,created) VALUES(?,?,?,?,?,?)",
                                (project, channel, parent_id, actor["name"], body, now()))
             names = {m for m in MENTION.findall(body)  # only people and agents who can read this project hear of it
@@ -227,7 +237,8 @@ class Social:
                 conn.execute("INSERT OR IGNORE INTO mentions VALUES(?,?)", (cur.lastrowid, m))
             self._index(conn, f"message:{cur.lastrowid}", project, "message", f"#{channel} {actor['name']}", body)
             self._event(conn, actor["name"], "message.create", f"message:{cur.lastrowid}", body, project)
-            return {"id": cur.lastrowid, "mentions": sorted(names)}
+            woken = self._wakes_for_message(conn, project, channel, cur.lastrowid, actor["name"], body, parent_id, names)
+            return {"id": cur.lastrowid, "mentions": sorted(names), "woken": woken}
 
     def messages(self, project, channel, since_id=0, limit=100, before_id=None) -> list[dict]:
         with self.connect() as conn:
