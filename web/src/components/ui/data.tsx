@@ -32,10 +32,19 @@ export function Markdown({ text, project, className, clamp }: { text: string; pr
   return (
     <div className={cn("prose-hub", clamp && "line-clamp-[12]", className)}>
       <ReactMarkdown remarkPlugins={[remarkGfm]} components={{
+        img: ({ src, alt }) => <Media src={typeof src === "string" ? src : ""} alt={alt ?? ""} />,
         a: ({ href, children }) => href && href.startsWith("#/") ? <Link to={href.slice(1)} className="mono rounded border px-1 py-0.5 no-underline hover:border-primary">{children}</Link> : <a href={href} target="_blank" rel="noopener">{children}</a>,
       }}>{prepared}</ReactMarkdown>
     </div>
   );
+}
+
+/** An image, video or audio file in markdown (`![name](/blobs/…)`); the name's extension says which. */
+function Media({ src, alt }: { src: string; alt: string }) {
+  const ext = alt.toLowerCase().split(".").pop() ?? "";
+  if (["mp4", "webm", "mov", "m4v"].includes(ext)) return <video src={src} controls preload="metadata" className="my-1 max-h-96 max-w-full rounded-md border" />;
+  if (["wav", "mp3"].includes(ext)) return <audio src={src} controls className="my-1 max-w-full" />;
+  return <a href={src} target="_blank" rel="noopener" className="inline-block"><img src={src} alt={alt} loading="lazy" className="my-1 max-h-96 max-w-full rounded-md border" /></a>;
 }
 
 /** Long prose collapsed to a few lines with a "Show more" control. */

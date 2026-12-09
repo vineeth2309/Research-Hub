@@ -32,7 +32,10 @@ CREATE TABLE IF NOT EXISTS deliveries(id INTEGER PRIMARY KEY, participant TEXT N
 CREATE INDEX IF NOT EXISTS deliveries_queue ON deliveries(participant, status, id);
 -- what each agent is doing, as its runner last reported it (idle, working, paused, error, stopped)
 CREATE TABLE IF NOT EXISTS presence(participant TEXT PRIMARY KEY, state TEXT NOT NULL, note TEXT NOT NULL DEFAULT '',
-    until TEXT NOT NULL DEFAULT '', updated TEXT NOT NULL);
+    until TEXT NOT NULL DEFAULT '', updated TEXT NOT NULL, info TEXT NOT NULL DEFAULT '{}');
+-- the model and thinking level an agent's owner chose on the hub; its runner applies them from the next turn
+CREATE TABLE IF NOT EXISTS agent_settings(participant TEXT PRIMARY KEY, model TEXT NOT NULL DEFAULT '',
+    effort TEXT NOT NULL DEFAULT '', updated TEXT NOT NULL, updated_by TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS api_keys(id INTEGER PRIMARY KEY, participant TEXT NOT NULL, label TEXT NOT NULL,
     prefix TEXT NOT NULL, key_hash TEXT NOT NULL UNIQUE, created_by TEXT NOT NULL, created TEXT NOT NULL,
     last_used TEXT NOT NULL DEFAULT '', expires TEXT NOT NULL DEFAULT '', revoked TEXT NOT NULL DEFAULT '');
@@ -168,8 +171,10 @@ MIGRATIONS: list[tuple[int, str]] = [
         "UPDATE participants SET inbox_seen=(SELECT json_group_object(m.project, participants.inbox_seen_at) "
         "FROM memberships m WHERE m.participant=participants.name) WHERE inbox_seen_at!='';"
         "ALTER TABLE participants DROP COLUMN inbox_seen_at;"),
+    # 4: what a runner reports about its agent (tool, model, thinking level, context used)
+    (4, "ALTER TABLE presence ADD COLUMN info TEXT NOT NULL DEFAULT '{}';"),
 ]
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 MAX_BLOB = 25 * 1024 * 1024
 SHA = re.compile(r"[0-9a-f]{64}")
@@ -260,4 +265,8 @@ def sniff_mime(head: bytes) -> str | None:
         return "image/gif"
     if head.startswith(b"ID3") or head[:2] == b"\xff\xfb":
         return "audio/mpeg"
+    if head[4:8] == b"ftyp":
+        return "video/mp4"
+    if head.startswith(b"\x1a\x45\xdf\xa3"):
+        return "video/webm"
     return None

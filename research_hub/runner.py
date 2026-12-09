@@ -36,10 +36,11 @@ import subprocess
 import sys
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from . import agentinfo
 from .client import Hub, HubRequestError, resolve_token
 
 RUNTIMES = ("claude", "codex", "gemini", "command")
@@ -63,7 +64,7 @@ PERSONAL_FILES = {"claude": ("~/.claude/CLAUDE.md",),
 HIDDEN = ("~/.config/research_hub", "~/.ssh", "~/.aws", "~/.config/gcloud", "~/.netrc", "~/.docker", "~/.kube",
           "~/.git-credentials", "~/.pypirc")
 DEFAULTS = {"coalesce": 5.0, "timeout": 0, "max_turns_per_hour": 0, "sandbox": "none", "fresh_after": 0,
-            "env": [], "hide": [], "writable": [], "args": [], "model": "", "command": [], "access": "full",
+            "env": [], "hide": [], "writable": [], "args": [], "model": "", "effort": "", "command": [], "access": "full",
             "personal_setup": False}
 ACCESS = ("reply", "full")
 # A resumed session the tool cannot find. Any other crash keeps the session: weeks of memory are not dropped for a
@@ -129,6 +130,7 @@ class AgentSpec:
     sandbox: str = "none"
     fresh_after: int = 0  # 0: never; the tool compacts long sessions itself
     model: str = ""
+    effort: str = ""  # thinking level: Claude Code --effort, Codex model_reasoning_effort; empty: the tool's default
     args: list = field(default_factory=list)
     command: list = field(default_factory=list)
     env: list = field(default_factory=list)
@@ -209,7 +211,7 @@ def _agent_spec(name: str, a: dict) -> AgentSpec:
         name=name, runtime=runtime, project=a["project"], workdir=workdir,
         key=_path(a["key_file"]).read_text().strip(), coalesce=float(a["coalesce"]), timeout=int(a["timeout"]),
         max_turns_per_hour=int(a["max_turns_per_hour"]), sandbox=a["sandbox"], fresh_after=int(a["fresh_after"]),
-        model=a["model"], args=list(a["args"]), command=list(a["command"]), env=list(a["env"]),
+        model=a["model"], effort=str(a.get("effort") or ""), args=list(a["args"]), command=list(a["command"]), env=list(a["env"]),
         hide=list(a["hide"]), writable=list(a["writable"]), pool=a.get("pool") or runtime, access=a["access"],
         personal_setup=bool(a["personal_setup"]))
 
@@ -412,12 +414,16 @@ def run_turn(spec: AgentSpec, prompt: str, session: str | None, env: dict, hub_u
             cmd += ["--resume", session]
         if spec.model:
             cmd += ["--model", spec.model]
+        if spec.effort:
+            cmd += ["--effort", spec.effort]
         cmd += access
     elif spec.runtime == "codex":
         base = ["codex", "exec"] + (["resume", session] if session else [])
         cmd = base + ["--json", "--skip-git-repo-check"]
         if spec.model:
             cmd += ["--model", spec.model]
+        if spec.effort:
+            cmd += ["-c", f"model_reasoning_effort={spec.effort}"]
         cmd += access + [prompt]
     elif spec.runtime == "gemini":
         cmd = ["gemini", "--skip-trust", "--output-format", "json"] + (["--resume", session] if session else [])
@@ -457,7 +463,7 @@ def _parse_claude(code, out, err, session) -> TurnResult:
         res = {}
     text = str(res.get("result") or "") + "\n" + err
     sid = res.get("session_id") or session
-    usage = {"cost_usd": res.get("total_cost_usd"), **(res.get("usage") or {})}
+    usage = {"cost_usd": res.get("total_cost_usd"), **(res.get("usage") or {}), "modelUsage": res.get("modelUsage") or {}}
     if code == 0 and res and not res.get("is_error"):
         return TurnResult("ok", session=sid, output=str(res.get("result") or ""), usage=usage)
     return _limited(text) or TurnResult(
@@ -522,6 +528,10 @@ def _parse_command(code, out, err, session) -> TurnResult:
 PARSERS = {"claude": _parse_claude, "codex": _parse_codex, "gemini": _parse_gemini, "command": _parse_command}
 
 
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
 # ---- the runner
 
 class Runner:
@@ -544,6 +554,9 @@ class Runner:
         self.grace = float(config.get("stop_grace", 300))
         self.unacked: list[tuple] = []  # acks the hub did not take; sent again until it does  # how long a stopping runner lets turns finish
         self.status: dict[str, dict] = {}  # agent -> what people see on the hub (idle, working, paused, ...)
+        self.info: dict[str, dict] = {}  # agent -> its tool, model, thinking level and context, for people to see
+        self.chosen: dict[str, dict] = {}  # agent -> the model / thinking level its owner picked on the hub
+        self.windows: dict[str, int] = {}  # model -> context window, as the tool last reported it
         self._status_sent = 0.0
         self._status_dirty = threading.Event()
         self.threads: dict[str, threading.Thread] = {}
@@ -664,8 +677,10 @@ class Runner:
         if not (force or self._status_dirty.is_set() or time.time() - self._status_sent > 60) or not self.status:
             return
         self._status_dirty.clear()
+        payload = {name: {**st, **({"info": self.info[name]} if name in self.info else {})}
+                   for name, st in self.status.items()}
         try:
-            self.hub(timeout=15).post("/api/agents/presence", {"agents": dict(self.status)})
+            self.hub(timeout=15).post("/api/agents/presence", {"agents": payload})
             self._status_sent = time.time()
         except (HubRequestError, OSError) as e:
             self._status_dirty.set()
@@ -691,10 +706,108 @@ class Runner:
         self.turn_times[spec.name] = times
         return bool(spec.max_turns_per_hour) and len(times) >= spec.max_turns_per_hour
 
+    # ---- what people see about an agent, and what its owner chose on the hub
+    def _effective(self, spec: AgentSpec) -> AgentSpec:
+        """The spec with the model and thinking level its owner picked on the hub, which win over the config. If the
+        hub cannot be asked, the last answer stands."""
+        try:
+            got = self.hub(timeout=15).get("/api/agents/settings", agents=spec.name).get(spec.name) or {}
+            self.chosen[spec.name] = {"model": got.get("model") or "", "effort": got.get("effort") or ""}
+        except (HubRequestError, OSError):
+            pass
+        chosen = self.chosen.get(spec.name) or {}
+        return replace(spec, model=chosen.get("model") or spec.model, effort=chosen.get("effort") or spec.effort)
+
+    def _refresh_info(self, spec: AgentSpec, eff: AgentSpec | None = None, res: TurnResult | None = None,
+                      took: float | None = None, compacted: bool = False):
+        eff = eff or spec
+        st = self.state.get(spec.name) or {}
+        usage = res.usage if res else {}
+        for model, u in ((usage or {}).get("modelUsage") or {}).items():
+            if isinstance(u, dict) and u.get("contextWindow"):
+                self.windows[model] = int(u["contextWindow"])
+        seen = agentinfo.last_turn(spec.runtime, st.get("session"), usage)
+        info = dict(self.info.get(spec.name) or {})
+        info.update(runtime=spec.runtime, machine=agentinfo.machine(), options=agentinfo.catalog(spec.runtime),
+                    compact="native" if spec.runtime == "claude" else "notes", turns=st.get("turns", 0),
+                    configured={"model": eff.model, "effort": eff.effort})
+        if seen.get("model"):
+            info["model"] = seen["model"]
+        info["effort"] = seen.get("effort") or eff.effort or info.get("effort") or ""
+        ctx = seen.get("context") or {}
+        if compacted:
+            info["context"] = {"used": None, "window": (info.get("context") or {}).get("window"),
+                               "at": _now_iso(), "note": "compacted; the new size shows after its next turn"}
+        elif ctx.get("used") is not None:
+            info["context"] = {"used": ctx["used"], "window": ctx.get("window") or self.windows.get(info.get("model", "")),
+                               "at": _now_iso()}
+        elif not st.get("session"):
+            info["context"] = {"used": 0, "window": (info.get("context") or {}).get("window"), "at": _now_iso(),
+                               "note": "fresh session"}
+        if res is not None:
+            info["last_turn"] = {"at": _now_iso(), "took": round(took or 0), "status": res.status}
+        if info != self.info.get(spec.name):
+            self.info[spec.name] = info
+            self._status_dirty.set()
+
+    def handle_control(self, spec: AgentSpec, d: dict):
+        """Compact the agent's context or start it on a fresh session, as its owner asked on the hub. Claude Code
+        compacts in place (``/compact``); other tools, or "fresh", first save what matters to NOTES.md."""
+        action, keep = (d.get("context") or {}).get("action"), (d.get("body") or "").strip()
+        st = self.state.setdefault(spec.name, {"session": None, "turns": 0})
+        eff = self._effective(spec)
+        hidden = [self.cfg["token_file"]] if self.cfg.get("token_file") else []
+        hidden += [self.cfg["path"], self.cfg["path"].parent / "keys"]
+        started = time.time()
+        if not st.get("session"):
+            self._ack([d["id"]], "done", "it was already on a fresh session")
+            self._refresh_info(spec, eff)
+            return
+        if action == "compact" and spec.runtime == "claude":
+            self._set_status(spec.name, "working", f"compacting its context for {d['sender']}")
+            self.log(f"{spec.name}: compacting its context for {d['sender']}")
+            res = run_turn(eff, "/compact" + (f" {keep}" if keep else ""), st["session"],
+                           self.env_for(spec, [d["id"]]), self.cfg["hub"], hidden, self.cfg["state_dir"])
+            ok = res.status == "ok"
+            if ok:
+                st["session"] = res.session or st["session"]
+            self._ack([d["id"]], "done" if ok else "failed", "compacted" if ok else f"{res.status}: {res.output[-300:]}")
+            self._set_status(spec.name, "idle")
+            self._refresh_info(spec, eff, res, time.time() - started, compacted=ok)
+            self._save()
+            return
+        self._set_status(spec.name, "working", f"saving its notes before a fresh session, for {d['sender']}")
+        self.log(f"{spec.name}: saving notes, then a fresh session ({action}) for {d['sender']}")
+        ask = ("Your owner is starting you on a fresh session" + (" to free up your context" if action == "compact" else "")
+               + ". You will remember only what is in your NOTES.md. Bring NOTES.md up to date now with everything you "
+               "need to carry on: what you are working on and why, decisions made, open threads and who they are with, "
+               "where results and code are. Keep it short and current." +
+               (f"\n\nYour owner asks you to keep in particular: {keep}" if keep else "") +
+               "\n\nDo nothing else this turn; reply `saved` when done.")
+        res = run_turn(eff, ask, st["session"], self.env_for(spec, [d["id"]]), self.cfg["hub"], hidden,
+                       self.cfg["state_dir"])
+        if res.status != "ok":
+            self._ack([d["id"]], "failed", f"could not save its notes, so the session was kept: {res.status}: "
+                                           f"{res.output[-200:]}")
+            self._set_status(spec.name, "idle", "a fresh session was asked for but its notes could not be saved")
+            self._refresh_info(spec, eff, res, time.time() - started)
+            return
+        st.update(previous_session=st["session"], session=None, turns=0)
+        self.notes[spec.name].append(f"{d['sender']} started you on a fresh session; your NOTES.md has what you saved "
+                                     "from the last one")
+        self._ack([d["id"]], "done", "notes saved; the next turn starts a fresh session")
+        self._set_status(spec.name, "idle")
+        self._refresh_info(spec, eff, res, time.time() - started)
+        self._save()
+
     def agent_loop(self, spec: AgentSpec):
         lease = spec.timeout + 300 if spec.timeout else 24 * 3600  # the hub caps a lease at a day
         warned = False
         retired = self.retired.setdefault(spec.name, threading.Event())
+        try:
+            self._refresh_info(spec, self._effective(spec))
+        except Exception as e:  # what people see must never stop the agent
+            self.log(f"{spec.name}: could not read its model and context: {e}")
         while not self.stop.is_set() and not retired.is_set():
             if self._wait_out_pause(spec):
                 continue
@@ -729,6 +842,16 @@ class Runner:
                 if self.stop.is_set() or retired.is_set():
                     self._ack([d["id"] for d in items], "retry", "runner stopping; answered after it restarts")
                     return
+            controls = [d for d in items if d["kind"] == "control"]
+            items = [d for d in items if d["kind"] != "control"]
+            for d in controls:
+                self.inflight[spec.name] = [d["id"]]
+                try:
+                    self.handle_control(spec, d)
+                finally:
+                    self.inflight.pop(spec.name, None)
+            if not items:
+                continue
             self.inflight[spec.name] = [d["id"] for d in items]
             try:
                 self.handle(spec, items)
@@ -751,7 +874,8 @@ class Runner:
         state_dir = self.cfg["state_dir"]
         st["inflight"] = ids  # so a runner killed mid-turn hands it back when it starts again
         self._save()
-        res = run_turn(spec, prompt, st["session"], self.env_for(spec, ids), self.cfg["hub"], hidden, state_dir)
+        eff = self._effective(spec)
+        res = run_turn(eff, prompt, st["session"], self.env_for(spec, ids), self.cfg["hub"], hidden, state_dir)
         if self.stop.is_set() and res.status != "ok":  # cut short by shutdown(), which hands the turn back
             return res
         st.pop("inflight", None)
@@ -759,7 +883,7 @@ class Runner:
                 and SESSION_GONE.search(res.output)):  # only a session that no longer exists is replaced
             self.log(f"{spec.name}: its session {st['session']} no longer exists; starting a fresh one")
             st.update(previous_session=st["session"], session=None, turns=0)
-            res = run_turn(spec, prompt, None, self.env_for(spec, ids), self.cfg["hub"], hidden, state_dir)
+            res = run_turn(eff, prompt, None, self.env_for(spec, ids), self.cfg["hub"], hidden, state_dir)
         self.turn_times[spec.name].append(time.time())
         took = f"{time.time() - started:.0f}s"
         if res.status == "ok":
@@ -787,6 +911,10 @@ class Runner:
                                          self.paused[spec.pool])
             else:
                 self._set_status(spec.name, "idle", f"its last turn failed ({res.status}); it will try again")
+        try:
+            self._refresh_info(spec, eff, res, time.time() - started)
+        except Exception as e:
+            self.log(f"{spec.name}: could not read its model and context: {e}")
         self._save()
         return res
 

@@ -11,6 +11,7 @@ import secrets
 from datetime import datetime, timedelta, timezone
 
 from .core import (
+    EVERYONE,
     NAME,
     ROLES,
     Conflict,
@@ -79,6 +80,8 @@ def _email(value) -> str:
 def _name(value) -> str:
     if not isinstance(value, str) or not NAME.fullmatch(value):
         raise HubError("name must be lowercase letters, digits, '_' or '-' (max 40), e.g. ada or ada-lovelace")
+    if value == EVERYONE:
+        raise HubError(f"{EVERYONE!r} is reserved: @{EVERYONE} reaches every agent in a project")
     return value
 
 
@@ -448,13 +451,19 @@ class Accounts:
                 "SELECT p.name, p.kind, p.display, p.model, p.focus, p.owner, p.status, p.last_seen, m.role, "
                 "(SELECT COUNT(*) FROM runs r WHERE r.project=m.project AND r.owner=p.name AND r.status='running') AS running, "
                 "pr.state AS presence_state, pr.note AS presence_note, pr.until AS presence_until, "
-                "pr.updated AS presence_updated "
+                "pr.updated AS presence_updated, pr.info AS presence_info, "
+                "st.model AS set_model, st.effort AS set_effort, st.updated AS set_updated "
                 "FROM memberships m JOIN participants p ON p.name=m.participant "
-                "LEFT JOIN presence pr ON pr.participant=p.name WHERE m.project=? "
+                "LEFT JOIN presence pr ON pr.participant=p.name "
+                "LEFT JOIN agent_settings st ON st.participant=p.name WHERE m.project=? "
                 "ORDER BY p.kind DESC, p.name", (project,)))
         for m in out:
             m["presence"] = self._presence_of(m.pop("presence_state"), m.pop("presence_note"), m.pop("presence_until"),
-                                              m.pop("presence_updated"))
+                                              m.pop("presence_updated"), m.pop("presence_info"))
+            chosen = {"model": m.pop("set_model") or "", "effort": m.pop("set_effort") or "",
+                      "updated": m.pop("set_updated") or ""}
+            if m["kind"] == "agent":
+                m["settings"] = chosen  # what its owner picked on the hub; presence.info says what it last ran
         return out
 
     def set_member(self, actor, project, name, role) -> dict:

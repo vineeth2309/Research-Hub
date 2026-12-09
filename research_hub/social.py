@@ -222,22 +222,25 @@ class Social:
         with self.connect(write=True) as conn:
             if not conn.execute("SELECT 1 FROM channels WHERE project=? AND slug=?", (project, channel)).fetchone():
                 raise NotFound(f"channel {channel!r} does not exist in {project}")
+            replied_to = None
             if parent_id is not None:  # threads are one level deep: a reply to a reply joins the same thread
-                parent = conn.execute("SELECT COALESCE(parent_id, id) FROM messages WHERE id=? AND project=? AND "
-                                      "channel=?", (int(parent_id), project, channel)).fetchone()
+                parent = conn.execute("SELECT COALESCE(parent_id, id), author FROM messages WHERE id=? AND project=? "
+                                      "AND channel=?", (int(parent_id), project, channel)).fetchone()
                 if not parent:
                     raise NotFound(f"message {parent_id} is not in #{channel}")
-                parent_id = parent[0]
+                parent_id, replied_to = parent[0], parent[1]
             cur = conn.execute("INSERT INTO messages(project,channel,parent_id,author,body,created) VALUES(?,?,?,?,?,?)",
                                (project, channel, parent_id, actor["name"], body, now()))
             names = {m for m in MENTION.findall(body)  # only people and agents who can read this project hear of it
                      if (who := conn.execute("SELECT name, kind, admin FROM participants WHERE name=? AND status='active'",
                                              (m,)).fetchone()) and self._role(conn, dict(who), project)}
+            names |= self._everyone(conn, project, body) - {actor["name"]}
             for m in names:
                 conn.execute("INSERT OR IGNORE INTO mentions VALUES(?,?)", (cur.lastrowid, m))
             self._index(conn, f"message:{cur.lastrowid}", project, "message", f"#{channel} {actor['name']}", body)
             self._event(conn, actor["name"], "message.create", f"message:{cur.lastrowid}", body, project)
-            woken = self._wakes_for_message(conn, project, channel, cur.lastrowid, actor["name"], body, parent_id, names)
+            woken = self._wakes_for_message(conn, project, channel, cur.lastrowid, actor["name"], body, parent_id, names,
+                                            replied_to)
             return {"id": cur.lastrowid, "mentions": sorted(names), "woken": woken}
 
     def messages(self, project, channel, since_id=0, limit=100, before_id=None) -> list[dict]:

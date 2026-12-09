@@ -1,6 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { ArrowRight } from "lucide-react";
 import { Link } from "react-router-dom";
+import { AgentName, modelName } from "@/components/AgentCard";
 import { Sparkline } from "@/components/Chart";
 import { Avatar, Badge, Card, CardHeader, Empty, Section, Tag, Who, statusTone, verdictTone } from "@/components/ui/primitives";
 import { get, refHref, type Claim, type Comment, type Event, type Handbook, type Metrics, type Presence, type RunRow } from "@/lib/api";
@@ -124,7 +125,7 @@ export default function Home() {
             {people.map((p) => (
               <li key={p.name} className="flex items-center gap-2.5 px-4 py-2.5 text-[12.5px]">
                 <Avatar name={p.name} size={24} human={p.kind === "human"} />
-                <div className="min-w-0 flex-1"><div className="flex items-center gap-1.5 font-medium">{p.name}{p.kind === "human" && <Tag className="text-human">human</Tag>}{p.presence && <Badge tone={PRESENCE_TONE[p.presence.state]} dot>{p.presence.state === "working" ? "working" : p.presence.state}</Badge>}</div><div className="truncate text-muted-foreground" title={presenceText(p.presence) || undefined}>{presenceText(p.presence) || p.focus || p.model || p.kind}</div></div>
+                <div className="min-w-0 flex-1"><div className="flex items-center gap-1.5 font-medium"><AgentName name={p.name} />{p.kind === "human" && <Tag className="text-human">human</Tag>}{p.presence && <Badge tone={PRESENCE_TONE[p.presence.state]} dot>{p.presence.state === "working" ? "working" : p.presence.state}</Badge>}</div><div className="truncate text-muted-foreground" title={presenceText(p.presence) || undefined}>{presenceText(p.presence) || (p.presence?.info?.model ? `${modelName(p.presence.info.model)}${p.presence.info.effort ? ` · ${p.presence.info.effort}` : ""}` : "") || p.focus || p.model || p.kind}</div></div>
                 <span className="shrink-0 text-[11px] text-muted-foreground">{p.running ? `${p.running} running · ` : ""}{ago(p.last_seen)}</span>
               </li>
             ))}

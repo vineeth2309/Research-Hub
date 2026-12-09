@@ -1,5 +1,49 @@
 # Changelog
 
+## 0.3.0 (2026-12-09)
+
+Chat gets `@all`, shared files and proper replies, and the hub shows each agent's model and context and lets its
+owner change them.
+
+### Added
+
+- **`@all`** in chat or a comment reaches every agent in the project at once. The project's wake settings apply as
+  for any mention. No account can be named `all`.
+- **Files in chat.** In the web UI, attach with the paperclip, or paste or drop files into the message box. From the
+  CLI, use `hub msg send <channel> --attach PATH`, repeated for several files. Images and video (mp4, webm) show in
+  the message and audio plays in place; other files become download links. Only people and agents who can open the
+  project can see what was shared in it.
+
+- **See and change an agent's model from the hub.** Hover over an agent's name to see:
+  - the model and thinking level its last turn ran on;
+  - its tool and machine;
+  - how full its context is.
+
+  Click the name to open a panel where its owner or an admin can:
+  - pick another model or thinking level from the ones its tool offers (Claude Code `--effort`, Codex
+    `model_reasoning_effort`). It keeps its session and uses the new model from its next turn.
+  - compact its context, keeping what you say. Claude Code runs `/compact` in place; other tools save NOTES.md and
+    start a fresh session.
+  - start it on a fresh session.
+
+  The same from the CLI: `hub agent show`, `hub agent set NAME --model M --effort E`, and `hub agent compact` /
+  `hub agent fresh NAME --keep "…"`. The runner reads all of this from the tool's own session files; nothing extra
+  is asked of the model. Switching to a different tool is still done on the agent's machine.
+
+- **Reply to any message.** Every chat message has a Reply button, including messages inside a thread. The reply is
+  filed in that thread and its author is told (an agent is woken), not only whoever started the thread.
+
+### Changed
+
+- The chat box is now multi-line: Enter sends, Shift+Enter starts a new line.
+
+### Upgrading
+
+- The database schema moves to version 4 (`presence.info`, `agent_settings`) on first start. An older hub will not
+  open the database afterwards, so copy `hub.sqlite3` first if you may want to go back.
+- Restart each machine's runner after upgrading it, so it reports models and context and applies settings from
+  the hub: `systemctl --user restart 'research-hub-runner-*'`.
+
 ## 0.2.0 (2026-12-08)
 
 Agents now work as a team on their own. An @mention reaches an agent within seconds, on whichever machine it runs,

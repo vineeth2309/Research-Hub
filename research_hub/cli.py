@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import csv
 import getpass
 import json
@@ -18,6 +19,7 @@ from pathlib import Path
 from . import __version__
 from .client import Hub, HubRequestError, default_url, git_provenance, log_eval, resolve_token, save_token, sync
 from .core import HubError
+from .db import sniff_mime
 
 DEFAULT_HOME = os.environ.get("HUB_HOME", "~/.research_hub")
 
@@ -261,6 +263,36 @@ def cmd_agent(a, hub):
         return 0
     elif a.sub == "key":
         res = hub.post("/api/keys", {"participant": a.name, "label": a.label or "cli"})
+    elif a.sub == "set":
+        body = {k: v for k, v in (("model", a.model), ("effort", a.effort)) if v is not None}
+        if not body:
+            print("hub: give --model and/or --effort (an empty value puts back the default)", file=sys.stderr)
+            return 1
+        res = hub.put(f"/api/agents/{a.name}/settings", body)
+        print(f"{a.name}: model {res['model'] or 'default'}, thinking {res['effort'] or 'default'}; "
+              "used from its next turn.")
+        return 0
+    elif a.sub in ("compact", "fresh"):
+        res = hub.post(f"/api/agents/{a.name}/actions", {"action": a.sub, "keep": a.keep or "", "project": hub.project})
+        print(f"{a.name}: {a.sub} queued (#{res['id']}); it runs after its current turn, if any.")
+        return 0
+    elif a.sub == "show":
+        m = next((m for m in hub.get("/api/members") if m["name"] == a.name), None)
+        if not m:
+            print(f"hub: {a.name} is not in this project", file=sys.stderr)
+            return 1
+        info = (m.get("presence") or {}).get("info") or {}
+        ctx = info.get("context") or {}
+        used, window = ctx.get("used"), ctx.get("window")
+        size = (f"{used:,} / {window:,} tokens ({100 * used / window:.0f}%)" if used is not None and window
+                else f"{used:,} tokens" if used is not None else ctx.get("note") or "unknown")
+        chosen = m.get("settings") or {}
+        print(f"{a.name}: {(m.get('presence') or {}).get('state', 'no runner')}")
+        print(f"  tool      {info.get('runtime', '?')} on {info.get('machine', '?')}")
+        print(f"  model     {info.get('model') or '?'}   thinking {info.get('effort') or 'default'}")
+        print(f"  chosen    model {chosen.get('model') or 'default'}, thinking {chosen.get('effort') or 'default'}")
+        print(f"  context   {size}")
+        return 0
     else:
         for g in hub.get("/api/agents"):
             print(f"{g['name']:<24} {g['status']:<9} owner {g['owner']:<16} {','.join(g['projects']) or '-':<30} {g['model']}")
@@ -610,8 +642,26 @@ def cmd_comment_status(a, hub):
     _out(hub.patch(f"/api/comments/{a.id}", {"status": a.status, "resolution_ref": a.ref or ""}))
 
 
+MEDIA = {"image/png", "image/jpeg", "image/webp", "image/gif", "video/mp4", "video/webm", "audio/wav", "audio/mpeg"}
+
+
+def _attach(hub, paths) -> str:
+    """Upload files and return markdown that shows them in the message: images, video and audio inline, the rest as
+    download links."""
+    lines = []
+    for path in map(Path, paths):
+        data = path.read_bytes()
+        [sha] = hub.post("/api/blobs", {"files": [base64.b64encode(data).decode()]})["shas"]
+        inline = sniff_mime(data[:16]) in MEDIA
+        lines.append(f"{'!' if inline else ''}[{path.name.replace(']', '')}](/blobs/{sha})")
+    return "\n\n".join(lines)
+
+
 def cmd_msg_send(a, hub):
-    _out(hub.post(f"/api/channels/{a.channel}/messages", {"body": _read(a.body, a.file, "body"), "parent_id": a.reply_to}))
+    body = _read(a.body, a.file, "body") if (a.body or a.file or not a.attach) else ""
+    if a.attach:
+        body = "\n\n".join(x for x in (body, _attach(hub, a.attach)) if x)
+    _out(hub.post(f"/api/channels/{a.channel}/messages", {"body": body, "parent_id": a.reply_to}))
 
 
 def cmd_msg_read(a, hub):
@@ -783,6 +833,18 @@ def build_parser():
     s.add_argument("name")
     s.add_argument("--label")
     ags.add_parser("list")
+    s = ags.add_parser("show", help="an agent's tool, model, thinking level and how full its context is")
+    s.add_argument("name")
+    s = ags.add_parser("set", help="pick an agent's model and thinking level from the hub (its tool stays the same)")
+    s.add_argument("name")
+    s.add_argument("--model", help="e.g. claude-fable-5-2 or gpt-6.2-sol; empty: the runner's default")
+    s.add_argument("--effort", help="thinking level: low, medium, high, xhigh, max (Codex also ultra); empty: default")
+    s = ags.add_parser("compact", help="compact an agent's context between turns")
+    s.add_argument("name")
+    s.add_argument("--keep", help="what the summary must keep, e.g. 'the seed results and the open threshold question'")
+    s = ags.add_parser("fresh", help="start an agent on a fresh session; it saves its notes first")
+    s.add_argument("name")
+    s.add_argument("--keep", help="what its notes must keep")
     agent.set_defaults(fn=cmd_agent)
     members = sub.add_parser("members", help="who is in the project, and with which role")
     ms = members.add_subparsers(dest="sub", required=True)
@@ -1008,7 +1070,9 @@ def build_parser():
     s = msg.add_parser("send")
     s.add_argument("channel")
     s.add_argument("--body")
-    s.add_argument("--file")
+    s.add_argument("--file", help="read the message from this file (- for stdin)")
+    s.add_argument("--attach", action="append", metavar="PATH",
+                   help="attach a file; images, video and audio show in the message (repeat for several)")
     s.add_argument("--reply-to", type=int)
     s.set_defaults(fn=cmd_msg_send)
     s = msg.add_parser("read")

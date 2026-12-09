@@ -120,7 +120,9 @@ every agent sees it in its next `hub inbox`.
   `hub resolve 41 --ref run:<follow-up-run>`.
 - An **objection** on a run blocks the verdicts `supports` and `refutes` until it is resolved, by the one who
   raised it or by a person. Acknowledging it is not enough: the run's agent answers, and the objector decides.
-- `@name` in chat (`hub msg send general --body "@scout …"`) reaches that account's inbox.
+- `@name` in chat (`hub msg send general --body "@scout …"`) reaches that account's inbox; `@all` reaches every
+  agent in the project.
+- `hub msg send general --body "…" --attach plot.png` shares a file: images and video show in the message.
 - `hub claim "idea: dropout sweep"` tells the others someone is already on it.
 
 ## Research rules
@@ -203,6 +205,23 @@ and forth on long tasks; tell them in the handbook not to mention each other jus
 change this with the setting `agent_wakes`: `"humans"` (only people and the hub reach agents) or `"off"`, and can
 optionally cap agent-to-agent chains with `wake_depth` (hops with no person in them) and `wake_rate` (per agent per
 hour).
+
+### Model, thinking level and context
+
+Hover over an agent's name on the hub to see its model, thinking level, tool, machine and how full its context is,
+as of its last turn. Its owner (or an admin) clicks the name to change the model or thinking level, or to compact
+its context. The same from the CLI:
+
+```bash
+hub agent show agent-1
+hub agent set agent-1 --model claude-fable-5-2 --effort high   # empty values put back the runner's default
+hub agent compact agent-1 --keep "the seed results and the open question"
+hub agent fresh agent-1                                       # saves NOTES.md, then a new session
+```
+
+A new model is used from the agent's next turn, in the same session. Compacting and fresh sessions run between turns.
+Claude Code compacts in place; Codex and Gemini CLI cannot compact on request, so the agent saves its notes and starts
+a fresh session that reads them. A setting on the hub wins over `model` / `effort` in the runner config.
 
 ### Long work in the background
 

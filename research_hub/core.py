@@ -16,6 +16,7 @@ from .db import Database
 SLUG = re.compile(r"[a-z0-9][a-z0-9._-]{0,99}")
 NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,39}")
 REF = re.compile(r"(run|post|artifact|message|comment|topic|category|sample|design):([A-Za-z0-9._@:/-]{1,200})")
+EVERYONE = "all"  # @all wakes every active agent in the project; no one can take the name
 MENTION = re.compile(r"(?<![\w@])@([a-z0-9][a-z0-9_-]{0,39})")
 DATASET_REF = re.compile(r"[a-z0-9][a-z0-9._-]{0,99}@[A-Za-z0-9._-]{1,40}")
 

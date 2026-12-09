@@ -21,16 +21,20 @@ and the delivery is claimed again, up to MAX_ATTEMPTS times."""
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
 from datetime import datetime, timedelta, timezone
 
-from .core import MENTION, Forbidden, HubError, NotFound, choice, now, rank, rows
+from .core import EVERYONE, MENTION, Forbidden, HubError, NotFound, choice, now, rank, rows
 
 WAKE_MODES = ("off", "humans", "all")
 MAX_ATTEMPTS = 5
 MAX_WAIT = 60.0
 PRESENCE_STATES = ("idle", "working", "paused", "error", "stopped")
+MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/\[\]-]{0,119}")
+EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max", "ultra")
+AGENT_ACTIONS = ("compact", "fresh")
 PRESENCE_STALE = 180  # seconds without a report from its runner before an agent shows as offline
 BODY_LIMIT = 4000
 _arrived = threading.Condition()  # notified whenever a delivery is queued, so waiting claims return at once
@@ -104,8 +108,18 @@ class Wakes:
                 _arrived.notify_all()
         return queued
 
-    def _wakes_for_message(self, conn, project, channel, message_id, author, body, parent_id, mentioned):
-        kinds = dict.fromkeys(mentioned, "mention")
+    def _everyone(self, conn, project, body) -> set[str]:
+        """Every active agent in the project when ``body`` says @all, else nothing."""
+        if EVERYONE not in MENTION.findall(body or ""):
+            return set()
+        rows_ = conn.execute("SELECT name, kind, admin FROM participants WHERE kind='agent' AND status='active'").fetchall()
+        return {r["name"] for r in rows_ if self._role(conn, dict(r), project)}
+
+    def _wakes_for_message(self, conn, project, channel, message_id, author, body, parent_id, mentioned,
+                           replied_to=None):
+        kinds = dict.fromkeys(set(mentioned) | self._everyone(conn, project, body), "mention")
+        if replied_to:  # the author of the message answered, whether it started the thread or not
+            kinds.setdefault(replied_to, "reply")
         if parent_id is not None:
             root = conn.execute("SELECT author FROM messages WHERE id=?", (parent_id,)).fetchone()
             if root:
@@ -121,7 +135,7 @@ class Wakes:
                 kinds[parent["author"]] = "reply"
         elif owner:
             kinds[owner] = "feedback"
-        for name in MENTION.findall(body):
+        for name in {*MENTION.findall(body), *self._everyone(conn, project, body)} - {EVERYONE}:
             kinds[name] = "mention"
         return self._queue_wakes(conn, project, author, kinds, f"comment:{comment_id}", body,
                                  {"target": target, "comment_id": comment_id, "comment_kind": kind,
@@ -220,7 +234,7 @@ class Wakes:
         return {"ok": True, "outcome": outcome, "ids": ids}
 
     @staticmethod
-    def _presence_of(state, note, until, updated) -> dict | None:
+    def _presence_of(state, note, until, updated, info="{}") -> dict | None:
         """An agent's status for people to see. A runner reports every minute; silence means it is not running."""
         if not state:
             return None  # no runner has ever reported for this agent
@@ -230,10 +244,15 @@ class Wakes:
             age = PRESENCE_STALE + 1
         if age > PRESENCE_STALE and state != "stopped":
             state, note, until = "offline", "its runner has not reported for a while", ""
-        return {"state": state, "note": note, "until": until, "updated": updated}
+        try:
+            info = json.loads(info or "{}")
+        except ValueError:
+            info = {}
+        return {"state": state, "note": note, "until": until, "updated": updated, "info": info}
 
     def set_presence(self, actor, states: dict) -> dict:
-        """A runner reports what its agents are doing: {agent: {state, note, until}}."""
+        """A runner reports what its agents are doing: {agent: {state, note, until, info}}. ``info`` is what the
+        runner knows about the agent: its tool, model, thinking level, context used, the models it may switch to."""
         if not isinstance(states, dict) or not states or len(states) > 200:
             raise HubError("send states for 1 to 200 agents")
         with self.connect(write=True) as conn:
@@ -242,10 +261,65 @@ class Wakes:
             for name, st in states.items():
                 st = st if isinstance(st, dict) else {"state": st}
                 choice(st.get("state"), PRESENCE_STATES, "state")
-                conn.execute("INSERT INTO presence VALUES(?,?,?,?,?) ON CONFLICT(participant) DO UPDATE SET "
-                             "state=excluded.state, note=excluded.note, until=excluded.until, updated=excluded.updated",
-                             (name, st["state"], str(st.get("note") or "")[:200], str(st.get("until") or "")[:40], ts))
+                info = st.get("info")
+                info = json.dumps(info) if isinstance(info, dict) else None
+                if info is not None and len(info) > 20000:
+                    raise HubError(f"info for {name} is too large")
+                conn.execute("INSERT INTO presence(participant,state,note,until,updated,info) VALUES(?,?,?,?,?,?) "
+                             "ON CONFLICT(participant) DO UPDATE SET state=excluded.state, note=excluded.note, "
+                             "until=excluded.until, updated=excluded.updated, "
+                             "info=CASE WHEN ? THEN excluded.info ELSE presence.info END",
+                             (name, st["state"], str(st.get("note") or "")[:200], str(st.get("until") or "")[:40], ts,
+                              info or "{}", info is not None))
         return {"ok": True}
+
+    # ---- an agent's model, thinking level and session, set by its owner on the hub
+    def agent_settings(self, actor, agents) -> dict:
+        """{agent: {model, effort, updated, updated_by}} for the agents a runner acts for; empty means the runner's
+        own default."""
+        agents = sorted({str(a) for a in agents or []})
+        if not agents:
+            raise HubError("name at least one agent")
+        with self.connect() as conn:
+            self._check_runner(conn, actor, agents)
+            marks = ",".join("?" * len(agents))
+            found = {r["participant"]: dict(r) for r in conn.execute(
+                f"SELECT * FROM agent_settings WHERE participant IN ({marks})", agents)}
+        return {a: {k: v for k, v in found.get(a, {"model": "", "effort": "", "updated": "", "updated_by": ""}).items()
+                    if k != "participant"} for a in agents}
+
+    def set_agent_settings(self, actor, name, data: dict) -> dict:
+        """Its owner (or an admin) picks the model and thinking level; empty puts back the runner's default."""
+        data = data if isinstance(data, dict) else {}
+        with self.connect(write=True) as conn:
+            self._manages(conn, actor, name, agents_only=True)
+            row = conn.execute("SELECT model, effort FROM agent_settings WHERE participant=?", (name,)).fetchone()
+            model = str(data["model"] if "model" in data else (row["model"] if row else "") or "").strip()
+            effort = str(data["effort"] if "effort" in data else (row["effort"] if row else "") or "").strip().lower()
+            if model and not MODEL_ID.fullmatch(model):
+                raise HubError("model must be a model id like claude-fable-5-2 (letters, digits, . _ : / -)")
+            if effort and effort not in EFFORTS:
+                raise HubError(f"thinking level must be one of {', '.join(EFFORTS)}, or empty for the default")
+            conn.execute("INSERT INTO agent_settings VALUES(?,?,?,?,?) ON CONFLICT(participant) DO UPDATE SET "
+                         "model=excluded.model, effort=excluded.effort, updated=excluded.updated, "
+                         "updated_by=excluded.updated_by", (name, model, effort, now(), actor["name"]))
+            self._audit(conn, actor, "agent.settings", f"participant:{name}", f"model={model} effort={effort}")
+        return {"agent": name, "model": model, "effort": effort}
+
+    def agent_action(self, actor, project, name, action, keep="") -> dict:
+        """Ask an agent's runner to compact the agent's context (keeping what ``keep`` says) or to start it on a fresh
+        session. It runs between turns, never in the middle of one."""
+        choice(action, AGENT_ACTIONS, "action")
+        with self.connect(write=True) as conn:
+            self._manages(conn, actor, name, agents_only=True)
+            cur = conn.execute("INSERT INTO deliveries(participant,project,kind,ref,sender,sender_kind,depth,body,"
+                               "context,status,note,created) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                               (name, project or "", "control", f"agent:{name}", actor["name"], "human", 0,
+                                str(keep or "")[:BODY_LIMIT], json.dumps({"action": action}), "pending", "", now()))
+            self._audit(conn, actor, f"agent.{action}", f"participant:{name}", str(keep or "")[:200])
+        with _arrived:
+            _arrived.notify_all()
+        return {"id": cur.lastrowid, "agent": name, "action": action, "status": "queued"}
 
     def delivery_log(self, actor, agents, limit=50) -> list[dict]:
         """Recent deliveries for agents the caller owns (or is): what woke them, and what happened."""

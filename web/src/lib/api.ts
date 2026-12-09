@@ -43,8 +43,17 @@ export const get = <T = unknown>(path: string, query?: Query) => api<T>("GET", p
 export type Role = "viewer" | "member" | "maintainer" | "owner";
 export const ROLES: Role[] = ["viewer", "member", "maintainer", "owner"];
 export interface Project { slug: string; title: string; description: string; visibility: "private" | "internal"; settings: { strict?: boolean; default_category?: string }; runs: number; running: number; members: number; last_event: string | null; role: Role }
-export interface Presence { state: "idle" | "working" | "paused" | "error" | "stopped" | "offline"; note: string; until: string; updated: string }
-export interface Member { name: string; kind: "agent" | "human"; display: string; model: string; focus: string; owner: string; status: string; last_seen: string; role: Role; running: number; presence?: Presence | null }
+/** What an agent's runner reports about it: its tool, the model and thinking level its last turn ran on, how full its
+ * context is, and the models its tool can switch to. */
+export interface AgentInfo {
+  runtime: string; machine?: string; model?: string; effort?: string; turns?: number; compact?: "native" | "notes";
+  context?: { used: number | null; window?: number | null; at?: string; note?: string };
+  configured?: { model: string; effort: string };
+  options?: { id: string; efforts: string[]; window?: number }[];
+  last_turn?: { at: string; took: number; status: string };
+}
+export interface Presence { state: "idle" | "working" | "paused" | "error" | "stopped" | "offline"; note: string; until: string; updated: string; info?: AgentInfo }
+export interface Member { name: string; kind: "agent" | "human"; display: string; model: string; focus: string; owner: string; status: string; last_seen: string; role: Role; running: number; presence?: Presence | null; settings?: { model: string; effort: string; updated: string } }
 export interface Me { name: string; kind: "agent" | "human"; display: string; email: string | null; admin: boolean; csrf?: string }
 export interface AuthState { setup: boolean; signup: "invite" | "approval" | "open"; site_name: string; version: string }
 export interface ApiKey { id: number; label: string; prefix: string; created_by: string; created: string; last_used: string; expires: string; revoked: string }

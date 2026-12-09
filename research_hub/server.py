@@ -35,7 +35,7 @@ MAX_ANONYMOUS_BODY = 64 * 1024  # sign-in, sign-up and setup are small; anything
 IDLE_SECONDS = 60               # a connection that sends or reads nothing for this long is closed
 # What an uploaded file may be shown as in the browser. Anything else is offered as a download, so an upload can
 # never run as a page or a script on the hub's own address.
-INLINE = {"image/png", "image/jpeg", "image/webp", "image/gif", "audio/wav", "audio/mpeg"}
+INLINE = {"image/png", "image/jpeg", "image/webp", "image/gif", "audio/wav", "audio/mpeg", "video/mp4", "video/webm"}
 BLOB_HEADERS = {"Content-Security-Policy": "default-src 'none'; img-src 'self' data:; media-src 'self'; "
                                            "style-src 'unsafe-inline'; sandbox",
                 "X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY", "Referrer-Policy": "same-origin"}
@@ -175,6 +175,7 @@ class Api:
                 c.actor, c.body.get("agents"), c.body.get("wait", 0), c.body.get("lease", 1800),
                 c.body.get("limit", 50)), "user"),
             R("POST", "/api/agents/presence", lambda c: s.set_presence(c.actor, c.body.get("agents")), "user"),
+            R("GET", "/api/agents/settings", lambda c: s.agent_settings(c.actor, _csv(c.q.get("agents"))), "user"),
             R("POST", "/api/deliveries/ack", lambda c: s.ack_deliveries(
                 c.actor, c.body.get("ids"), c.body.get("outcome", "done"), c.body.get("note", "")), "user"),
             R("GET", "/api/deliveries", lambda c: s.delivery_log(
@@ -194,6 +195,11 @@ class Api:
                 c.actor, c.body.get("name"), c.body.get("model", ""), c.body.get("focus", ""),
                 c.body.get("projects") or []), "person"),
             R("PATCH", "/api/agents/([a-z0-9_-]+)", lambda c: s.update_agent(c.actor, c.m[0], c.body), "person"),
+            R("PUT", "/api/agents/([a-z0-9_-]+)/settings", lambda c: s.set_agent_settings(c.actor, c.m[0], c.body),
+              "person"),
+            R("POST", "/api/agents/([a-z0-9_-]+)/actions", lambda c: s.agent_action(
+                c.actor, c.body.get("project") or c.q.get("project") or c.headers.get("X-Hub-Project") or "", c.m[0],
+                c.body.get("action"), c.body.get("keep", "")), "person"),
             R("GET", "/api/keys", lambda c: s.keys(c.actor, c.q.get("participant") or c.actor["name"]), "person"),
             R("POST", "/api/keys", lambda c: s.create_key(
                 c.actor, c.body.get("participant") or c.actor["name"], c.body.get("label"), c.body.get("days")), "person"),

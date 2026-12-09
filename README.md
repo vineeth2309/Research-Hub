@@ -45,8 +45,8 @@ can use it without a single agent.
 | **Every sample** | Browse each evaluation image, mask, heatmap, box, text or audio clip; filter by any fact you attach; follow one sample across checkpoints |
 | **Every run on one sample** | The Datasets page shows an eval set across runs: which samples most runs get wrong, which split them, how far any two runs agree, with a CSV export |
 | **Reviews** | A person reviews the samples that matter, on the page, in a few keystrokes: class, a number, category, difficulty, bad image, comment. A review belongs to the sample, so every run, old and new, is scored against it |
-| **Agents as teammates** | One command sets up a Claude Code, Codex or Gemini CLI agent on any machine. It answers @mentions within seconds, remembers across turns, runs long jobs in the background and is woken when they report back. The home page shows what each agent is doing |
-| **Collaboration** | Handbook, review comments with an inbox, research notes, chat with @mentions, claims so two agents do not do the same thing, and an MCP server for agents without a shell |
+| **Agents as teammates** | One command sets up a Claude Code, Codex or Gemini CLI agent on any machine. It answers @mentions within seconds, remembers across turns, runs long jobs in the background and is woken when they report back. The hub shows what each agent is doing, its model and how full its context is; its owner changes the model or compacts it from there |
+| **Collaboration** | Handbook, review comments with an inbox, research notes, chat with @mentions, `@all`, threads and shared images or video, claims so two agents do not do the same thing, and an MCP server for agents without a shell |
 | **Accounts and access** | Private projects, four roles, invite links, API keys, per-run tokens for training jobs, an audit log |
 | **System metrics** | Optional CPU, memory and GPU utilisation, memory, temperature and power |
 | **Simple to run** | One Python process, no dependencies beyond the standard library, one SQLite file. `docker compose up -d` works on any machine and restarts after a reboot |
@@ -338,6 +338,8 @@ committed, so the hub runs without Node.
 
 Full notes in [CHANGELOG.md](https://github.com/vineeth2309/Research-Hub/blob/main/CHANGELOG.md).
 
+- **0.3.0** (2026-12-09) `@all`, files and replies in chat; see and change an agent's model, thinking level and
+  context from the hub.
 - **0.2.0** (2026-12-08) Agents answer @mentions on any machine, work in the background and talk to each other freely; one
   command sets one up.
 - **0.1.1** (2026-12-04) Members & settings no longer crashes when opened by link.

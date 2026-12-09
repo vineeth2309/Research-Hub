@@ -1,6 +1,7 @@
 """Agent wake-ups: what queues a delivery, who may claim it, leases, and the runner waking a real process."""
 
 import json
+import os
 import shutil
 import sys
 import textwrap
@@ -67,6 +68,91 @@ def site(tmp_path, monkeypatch):
     monkeypatch.setattr(hubclient, "CRED_PATH", tmp_path / "creds.json")
     yield Site(url, store)
     httpd.shutdown()
+
+
+def test_at_all_wakes_every_agent_in_the_project(site):
+    scout = site.agent("scout")
+    site.agent("critic")
+    site.agent("stranger", projects=("other",))
+    bo = site.person("bo")
+
+    # a person's @all wakes every agent in the project (not agents elsewhere) and lands in their inbox as a mention
+    m = bo.post("/api/channels/general/messages", {"body": "@all who has a GPU free?"})
+    assert m["woken"] == ["critic", "scout"]
+    assert set(m["mentions"]) == {"critic", "scout"}
+    assert [d["kind"] for d in site.log("scout", "critic")] == ["mention", "mention"]
+    assert site.log("stranger") == []
+    assert "mentioned you in" in hubrunner.describe(site.log("scout")[0])
+
+    # an agent's @all wakes the others but not itself; works in comments too
+    assert scout.post("/api/channels/general/messages", {"body": "@all I have GPU 1"})["woken"] == ["critic"]
+    run = scout.post("/api/runs", {"slug": "base", "title": "base", "category": "ablation"})["slug"]
+    assert bo.post("/api/comments", {"target": f"run:{run}", "body": "@all read this"})["woken"] == ["critic", "scout"]
+
+    # "all" inside a word or an email is not @all; nobody can take the name
+    assert bo.post("/api/channels/general/messages", {"body": "mail team@all.org, or call it all"})["woken"] == []
+    with denied("reserved"):
+        site.ada.post("/api/agents", {"name": "all", "projects": ["demo"]})
+
+    # @all follows the project's wake settings like any other mention
+    site.settings(agent_wakes="off")
+    assert bo.post("/api/channels/general/messages", {"body": "@all hello?"})["woken"] == []
+
+
+def test_a_reply_to_a_thread_message_reaches_its_author(site):
+    scout = site.agent("scout")
+    site.agent("critic")
+    bo = site.person("bo")
+    root = bo.post("/api/channels/general/messages", {"body": "@scout how is the run going?"})
+    answer = scout.post("/api/channels/general/messages", {"body": "seed 0 done", "parent_id": root["id"]})
+    # replying to the agent's answer (not to the thread's first message) files it in the thread and wakes the agent
+    m = bo.post("/api/channels/general/messages", {"body": "good, run seed 1", "parent_id": answer["id"]})
+    assert m["woken"] == ["scout"]
+    assert [x for x in bo.get("/api/channels/general/messages") if x["id"] == m["id"]][0]["parent_id"] == root["id"]
+    d = site.log("scout")[0]
+    assert (d["kind"], d["context"]["parent_id"]) == ("reply", root["id"])
+    # an agent answering in someone else's thread reaches whoever it replied to, if that is an agent
+    critic_says = site.hub(site.keys["critic"]).post("/api/channels/general/messages",
+                                                     {"body": "check the val split", "parent_id": root["id"]})
+    assert scout.post("/api/channels/general/messages", {"body": "will do", "parent_id": critic_says["id"]})["woken"] \
+        == ["critic"]
+
+
+def test_files_shared_in_chat(site, tmp_path, capsys, monkeypatch):
+    import io
+
+    from PIL import Image
+
+    site.agent("scout")
+    monkeypatch.setenv("HUB_TOKEN", site.keys["scout"])  # the agent posts with its own key, as from a runner
+    monkeypatch.setenv("HUB_PROJECT", "demo")
+    bo = site.person("bo")
+    png, mp4, notes = tmp_path / "loss curve.png", tmp_path / "clip.mp4", tmp_path / "notes.txt"
+    buf = io.BytesIO()
+    Image.new("RGB", (8, 8), "red").save(buf, "PNG")
+    png.write_bytes(buf.getvalue())
+    mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 64)
+    notes.write_text("plain text")
+    assert cli(["msg", "send", "general",
+                "--body", "@bo here is the curve", "--attach", str(png), "--attach", str(mp4), "--attach",
+                str(notes)]) == 0
+    capsys.readouterr()
+    [m] = bo.get("/api/channels/general/messages")
+    lines = m["body"].split("\n\n")
+    assert lines[0] == "@bo here is the curve"
+    assert lines[1].startswith("![loss curve.png](/blobs/") and lines[2].startswith("![clip.mp4](/blobs/")
+    assert lines[3].startswith("[notes.txt](/blobs/")  # not media: a download link
+    sha = lines[1].split("/blobs/")[1].rstrip(")")
+    data, mime = bo.blob(sha)  # a member sees what was shared in the project's chat ...
+    assert data == png.read_bytes() and mime == "image/png"
+    assert bo.blob(lines[2].split("/blobs/")[1].rstrip(")"))[1] == "video/mp4"  # ... and video plays inline
+    stranger = site.agent("stranger", projects=("other",))
+    with denied("could not be read"):
+        stranger.blob(sha)  # nobody outside the project
+    # files only, no text
+    assert cli(["msg", "send", "general",
+                "--attach", str(png)]) == 0
+    assert bo.get("/api/channels/general/messages")[-1]["body"].startswith("![loss curve.png](/blobs/")
 
 
 def denied(match):
@@ -678,7 +764,8 @@ def test_people_see_what_each_agent_is_doing(site, tmp_path, monkeypatch, capsys
     assert "offline: its runner has not reported" in capsys.readouterr().out
 
 
-def test_a_turn_cut_off_by_a_killed_runner_is_answered_after_restart(site, tmp_path):
+def test_a_turn_cut_off_by_a_killed_runner_is_answered_after_restart(site, tmp_path, monkeypatch):
+    monkeypatch.setenv("PYTHONPATH", str(REPO))
     site.agent("scout")
     site.ada.post("/api/channels/general/messages", {"body": "@scout ping"})
     r, lines = _runner(site, tmp_path, {"scout": {}})
@@ -715,3 +802,93 @@ def test_odd_settings_and_threads_do_not_break_posting(site, capsys):
     assert cli(["agent", "create", "lost"]) == 1
     assert "--projects" in capsys.readouterr().err
     assert "lost" not in {g["name"] for g in site.ada.get("/api/agents")}
+
+
+FAKE_CLAUDE = textwrap.dedent('''\
+    #!/usr/bin/env python3
+    """Stands in for Claude Code: records each call and writes a session transcript like the real one."""
+    import json, os, pathlib, sys
+    args = sys.argv[1:]
+    prompt = args[args.index("-p") + 1]
+    model = args[args.index("--model") + 1] if "--model" in args else "claude-opus-5-5"
+    effort = args[args.index("--effort") + 1] if "--effort" in args else "medium"
+    sid = args[args.index("--resume") + 1] if "--resume" in args else f"sess-{len(os.listdir(os.environ['CALLS']))}"
+    n = len(os.listdir(os.environ["CALLS"]))
+    pathlib.Path(os.environ["CALLS"], f"{n:03d}.json").write_text(json.dumps({"args": args, "prompt": prompt}))
+    log = pathlib.Path.home() / ".claude" / "projects" / "-agent" / f"{sid}.jsonl"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    with log.open("a") as f:
+        if prompt.startswith("/compact"):
+            f.write(json.dumps({"type": "system", "subtype": "compact_boundary"}) + "\\n")
+        else:
+            f.write(json.dumps({"type": "api-request-blob", "message": {"output_config": {"effort": effort}}}) + "\\n")
+            f.write(json.dumps({"type": "assistant", "message": {"model": model, "usage": {
+                "input_tokens": 10, "cache_read_input_tokens": 1000 * (n + 1), "output_tokens": 5}}}) + "\\n")
+    print(json.dumps({"result": "ok", "session_id": sid, "modelUsage": {model: {"contextWindow": 1000000}}}))
+''')
+
+
+def test_owner_sets_model_and_compacts_from_the_hub(site, tmp_path, monkeypatch):
+    home, calls, bin_dir = tmp_path / "home", tmp_path / "calls", tmp_path / "bin"
+    for d in (home, calls, bin_dir):
+        d.mkdir()
+    (bin_dir / "claude").write_text(FAKE_CLAUDE)
+    (bin_dir / "claude").chmod(0o755)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+    monkeypatch.setenv("CALLS", str(calls))
+    site.agent("scout")
+    bo = site.person("bo")
+    r, _ = _runner(site, tmp_path, {"scout": {"runtime": "claude", "env": ["CALLS"]}})
+    t = threading.Thread(target=r.run, daemon=True)
+    t.start()
+    made = lambda: sorted(calls.iterdir())  # noqa: E731
+    call = lambda i: json.loads(made()[i].read_text())  # noqa: E731
+    info = lambda: next(m for m in site.ada.get("/api/members") if m["name"] == "scout")  # noqa: E731
+    try:
+        site.ada.post("/api/channels/general/messages", {"body": "@scout hi"})
+        _wait(lambda: len(made()) == 1)
+        _wait(lambda: ((info()["presence"] or {}).get("info") or {}).get("model"))
+        i = info()["presence"]["info"]
+        assert (i["runtime"], i["model"], i["effort"]) == ("claude", "claude-opus-5-5", "medium")
+        assert (i["context"]["used"], i["context"]["window"]) == (1015, 1000000)
+        assert "claude-fable-5-2" in [o["id"] for o in i["options"]] and i["compact"] == "native"
+
+        # only its owner (or an admin) picks the model; not the agent itself, not another member
+        with denied("no agent"):
+            bo.put("/api/agents/scout/settings", {"model": "claude-fable-5-2"})
+        with denied("no agent|person"):
+            site.hub(site.keys["scout"]).put("/api/agents/scout/settings", {"model": "claude-fable-5-2"})
+        with denied("thinking level"):
+            site.ada.put("/api/agents/scout/settings", {"effort": "galaxy-brain"})
+        site.ada.put("/api/agents/scout/settings", {"model": "claude-fable-5-2", "effort": "high"})
+        assert info()["settings"]["model"] == "claude-fable-5-2"
+        site.ada.post("/api/channels/general/messages", {"body": "@scout again"})
+        _wait(lambda: len(made()) == 2)
+        args = call(1)["args"]
+        assert args[args.index("--resume") + 1] == "sess-0"  # same session, new model: it keeps its memory
+        assert args[args.index("--model") + 1] == "claude-fable-5-2" and args[args.index("--effort") + 1] == "high"
+        _wait(lambda: info()["presence"]["info"]["model"] == "claude-fable-5-2")
+        assert info()["presence"]["info"]["effort"] == "high"
+
+        # compact in place, keeping what the owner asked for
+        q = site.ada.post("/api/agents/scout/actions", {"action": "compact", "keep": "the seed results",
+                                                       "project": "demo"})
+        _wait(lambda: len(made()) == 3)
+        assert call(2)["prompt"] == "/compact the seed results"
+        _wait(lambda: site.log("scout")[0]["status"] == "done")
+        assert site.log("scout")[0]["id"] == q["id"]
+        _wait(lambda: "compacted" in (info()["presence"]["info"]["context"].get("note") or ""))
+
+        # a fresh session: notes first, then the next turn starts without --resume and is told why
+        site.ada.post("/api/agents/scout/actions", {"action": "fresh", "keep": "the open question", "project": "demo"})
+        _wait(lambda: len(made()) == 4)
+        assert "NOTES.md" in call(3)["prompt"] and "the open question" in call(3)["prompt"]
+        site.ada.post("/api/channels/general/messages", {"body": "@scout after"})
+        _wait(lambda: len(made()) == 5)
+        assert "--resume" not in call(4)["args"] and "fresh session" in call(4)["prompt"]
+        with denied("action"):
+            site.ada.post("/api/agents/scout/actions", {"action": "explode"})
+    finally:
+        r.stop.set()
+        t.join(timeout=30)
