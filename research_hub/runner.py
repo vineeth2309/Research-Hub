@@ -770,7 +770,7 @@ class Runner:
                     asked = self._logins(set(got.get("limits") or []))
                 except HubRequestError as e:
                     # a hub from before this request existed: keep to the timed look-ups
-                    wait_for_hub = time.time() + (600 if e.status in (404, 405) else 15)
+                    wait_for_hub = time.time() + (120 if e.status in (404, 405) else 15)
                 except OSError:
                     wait_for_hub = time.time() + 15
             else:
