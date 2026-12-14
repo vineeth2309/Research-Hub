@@ -96,7 +96,7 @@ def check_listener(port: int) -> None:
                           f"then `hub remote setup --port {port + 1}`.")
 
 
-def setup(port: int, replace: bool = False, wait: int = 90, say=print) -> str:
+def setup(port: int, replace: bool = False, wait: int = 240, say=print) -> str:
     """Put the hub's proxy listener behind this machine's private HTTPS address. Returns that address."""
     me = machine()
     if not me["https"]:
@@ -125,7 +125,8 @@ def setup(port: int, replace: bool = False, wait: int = 90, say=print) -> str:
         _tailscale("funnel", f"--https={HTTPS_PORT}", "off")
         raise RemoteError("Tailscale reported the address as public, so it was turned off again. Nothing is served.")
     url = f"https://{me['name']}"
-    say(f"Tailscale now serves the hub at {url} (the first request fetches its certificate) ...")
+    say(f"Tailscale now serves the hub at {url}. Waiting for it to answer; the first time, fetching its "
+        "certificate can take a few minutes ...")
     end = time.monotonic() + wait
     while time.monotonic() < end:
         if _health(url, timeout=20).get("https"):
