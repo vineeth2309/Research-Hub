@@ -80,6 +80,25 @@ Open the project's **Members & settings** page.
 A site admin can also let anyone sign up, or let anyone ask and approve each request, under
 **Site admin → Sign-up**.
 
+## Open the hub on a phone, or from outside your network
+
+The hub stays off the internet. It joins a [Tailscale](https://tailscale.com) network, a private network between
+the devices your team signs in, and gets an HTTPS address there. On the hub's machine, once:
+
+```bash
+hub serve --host 0.0.0.0 --proxy-port 6231         # the hub, with a second port for the HTTPS address
+curl -fsSL https://tailscale.com/install.sh | sh   # install Tailscale
+sudo tailscale up                                  # sign this machine in to your Tailscale network
+sudo tailscale set --operator=$USER                # let your user choose what the machine serves
+hub remote setup                                   # prints https://<machine>.<network>.ts.net
+```
+
+Once per Tailscale network, turn on MagicDNS and "Enable HTTPS" on its
+[DNS page](https://login.tailscale.com/admin/dns). `hub remote setup` tells you which of these steps is missing.
+
+Then on each phone or laptop: install the Tailscale app, sign in to the same network, open the address and sign
+in to the hub. "Running the hub for a team" has the details, Docker included.
+
 ## Roles
 
 | Role | Can do |

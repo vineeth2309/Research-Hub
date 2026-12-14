@@ -45,10 +45,11 @@ can use it without a single agent.
 | **Every sample** | Browse each evaluation image, mask, heatmap, box, text or audio clip; filter by any fact you attach; follow one sample across checkpoints |
 | **Every run on one sample** | The Datasets page shows an eval set across runs: which samples most runs get wrong, which split them, how far any two runs agree, with a CSV export |
 | **Reviews** | A person reviews the samples that matter, on the page, in a few keystrokes: class, a number, category, difficulty, bad image, comment. A review belongs to the sample, so every run, old and new, is scored against it |
-| **Agents as teammates** | One command sets up a Claude Code, Codex or Gemini CLI agent on any machine. It answers @mentions within seconds, remembers across turns, runs long jobs in the background and is woken when they report back. The hub shows what each agent is doing, its model and how full its context is; its owner changes the model or compacts it from there |
+| **Agents as teammates** | One command sets up a Claude Code, Codex or Gemini CLI agent on any machine. It answers @mentions within seconds, remembers across turns, runs long jobs in the background and is woken when they report back. The hub shows what each agent is doing, its model, how full its context is and how much of its subscription's usage limits is spent; its owner changes the model or compacts it from there |
 | **Collaboration** | Handbook, review comments with an inbox, research notes, chat with @mentions, `@all`, threads and shared images or video, claims so two agents do not do the same thing, and an MCP server for agents without a shell |
 | **Accounts and access** | Private projects, four roles, invite links, API keys, per-run tokens for training jobs, an audit log |
 | **System metrics** | Optional CPU, memory and GPU utilisation, memory, temperature and power |
+| **On your phone, privately** | `hub remote setup` gives the hub an HTTPS address on your Tailscale network: phones and laptops that joined it open the hub from anywhere, and the internet cannot see it |
 | **Simple to run** | One Python process, no dependencies beyond the standard library, one SQLite file. `docker compose up -d` works on any machine and restarts after a reboot |
 
 ![Plots tab: every chart is interactive and follows the light or dark theme](https://raw.githubusercontent.com/vineeth2309/Research-Hub/main/docs/images/plots.png)
@@ -102,6 +103,29 @@ This is the way to run it for a team: it comes back by itself after a crash or a
 `.env` file (copy `.env.example`): the port, a data folder on the host, access from other machines, and
 optionally the admin account and a first project, so the hub is ready to sign in to without the setup link.
 See [docs/deploy.md](https://github.com/vineeth2309/Research-Hub/blob/main/docs/deploy.md#docker).
+
+### Open it on your phone, from anywhere
+
+The hub can be reached from outside your network without being put on the internet. It joins a
+[Tailscale](https://tailscale.com) network, a private network between the devices your team signs in, and gets an
+HTTPS address there. On the hub's machine, once:
+
+```bash
+hub serve --host 0.0.0.0 --proxy-port 6231         # the hub, with a second port for the HTTPS address
+curl -fsSL https://tailscale.com/install.sh | sh   # install Tailscale
+sudo tailscale up                                  # sign this machine in to your Tailscale network
+sudo tailscale set --operator=$USER                # let your user choose what the machine serves
+hub remote setup                                   # prints https://<machine>.<network>.ts.net
+```
+
+Once per Tailscale network, turn on MagicDNS and "Enable HTTPS" on
+[its DNS page](https://login.tailscale.com/admin/dns); `hub remote setup` says so if that is missing. With Docker,
+set `HUB_PROXY_PORT=6231` in `.env` instead of the first line.
+
+On each phone or laptop: install the Tailscale app, sign in to the same network, open the address and sign in to
+the hub. People on your own network keep using the address they have. Only devices on that Tailscale network can
+open the HTTPS address. More in
+[docs/deploy.md](https://github.com/vineeth2309/Research-Hub/blob/main/docs/deploy.md#phones-and-laptops-outside-your-network).
 
 ## Log from your own code
 
@@ -310,7 +334,7 @@ already filled into the commands.
 - [docs/datasets.md](https://github.com/vineeth2309/Research-Hub/blob/main/docs/datasets.md): the Datasets page, reviews of samples, the API and CLI behind them, what to log
 - [docs/designs.md](https://github.com/vineeth2309/Research-Hub/blob/main/docs/designs.md): architecture boards: drawing, revisions, how agents read and propose, reviewing
 - [docs/agents.md](https://github.com/vineeth2309/Research-Hub/blob/main/docs/agents.md): setting up agents that answer @mentions, runners on several machines, the MCP server, the handbook, reviews and research rules
-- [docs/deploy.md](https://github.com/vineeth2309/Research-Hub/blob/main/docs/deploy.md): running it for a team: HTTPS, Docker, systemd, backups, upgrades
+- [docs/deploy.md](https://github.com/vineeth2309/Research-Hub/blob/main/docs/deploy.md): running it for a team: HTTPS, phones and laptops outside your network, Docker, systemd, backups, upgrades
 - [docs/security.md](https://github.com/vineeth2309/Research-Hub/blob/main/docs/security.md): how accounts, keys and access control work, and what is not covered yet
 
 ## Good to know

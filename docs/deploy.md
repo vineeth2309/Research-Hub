@@ -55,8 +55,12 @@ On the hub's machine, once:
 hub serve --host 0.0.0.0 --proxy-port 6231        # the hub, with a second port for the HTTPS proxy
 curl -fsSL https://tailscale.com/install.sh | sh   # install Tailscale
 sudo tailscale up                                  # sign this machine in to your Tailscale network
+sudo tailscale set --operator=$USER                # let your user choose what the machine serves
 hub remote setup                                   # give the hub a private HTTPS address
 ```
+
+Once per Tailscale network, an admin of it turns on MagicDNS and "Enable HTTPS" on its
+[DNS page](https://login.tailscale.com/admin/dns). The first run then waits a few minutes for the certificate.
 
 `hub remote setup` prints the address, `https://<machine>.<network>.ts.net`, and records it in the hub when you
 are signed in as a site admin (`hub login`). If something is missing it says what, and where to fix it: Tailscale
