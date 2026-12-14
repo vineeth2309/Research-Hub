@@ -124,9 +124,10 @@ def _csv(value) -> list[str]:
 class Call:
     """One request's context. ``project`` resolves lazily so project-free routes never require one."""
 
-    def __init__(self, api, actor, m, q, body, headers, ip, session):
+    def __init__(self, api, actor, m, q, body, headers, ip, session, secure=False):
         self.api, self.actor, self.m, self.q, self.body, self.headers = api, actor, m, q, body, headers
         self.ip, self.session = ip, session
+        self.secure = secure  # the browser reached the hub over HTTPS: its cookies are marked Secure
         self.cookies: list[str] = []  # Set-Cookie values for the response
 
     @property
@@ -156,7 +157,8 @@ class Api:
         R = self._route
         self.routes = [
             # ---- no sign-in needed
-            R("GET", "/api/health", lambda c: {"ok": True, "time": now(), "version": __version__}, "public"),
+            R("GET", "/api/health", lambda c: {"ok": True, "time": now(), "version": __version__,
+                                              "https": c.secure}, "public"),
             R("GET", "/api/auth/state", self._state, "public"),
             R("POST", "/api/auth/setup", self._setup, "public"),
             R("POST", "/api/auth/login", self._login, "public"),
@@ -211,6 +213,7 @@ class Api:
             R("GET", "/api/admin/users", lambda c: s.users(), "admin"),
             R("PATCH", "/api/admin/users/([a-z0-9_-]+)", lambda c: s.update_user(c.actor, c.m[0], c.body), "admin"),
             R("POST", "/api/admin/users/([a-z0-9_-]+)/reset", lambda c: s.create_reset(c.actor, c.m[0]), "admin"),
+            R("GET", "/api/remote", lambda c: {"url": s.site_settings()["remote_url"], "https": c.secure}, "user"),
             R("GET", "/api/admin/settings", lambda c: s.site_settings(), "admin"),
             R("PATCH", "/api/admin/settings", lambda c: s.set_site_settings(c.actor, c.body), "admin"),
             R("GET", "/api/admin/invites", lambda c: s.invites(c.actor), "admin"),
@@ -392,7 +395,7 @@ class Api:
             for limit, key in limits:
                 limit.hit(key)
             raise
-        c.cookies.append(self._cookie(session["token"], SESSION_DAYS * 86400))
+        c.cookies.append(self._cookie(session["token"], SESSION_DAYS * 86400, c.secure))
         return {"name": session["name"], "csrf": session["csrf"]}
 
     def _signup(self, c):
@@ -409,12 +412,12 @@ class Api:
     def _logout(self, c):
         if c.session:
             self.store.logout(c.session)
-        c.cookies.append(self._cookie("", 0))
+        c.cookies.append(self._cookie("", 0, c.secure))
         return {"ok": True}
 
-    def _cookie(self, value: str, max_age: int) -> str:
+    def _cookie(self, value: str, max_age: int, secure: bool = False) -> str:
         return (f"{COOKIE}={value}; Path=/; Max-Age={max_age}; HttpOnly; SameSite=Lax"
-                + ("; Secure" if self.secure_cookies else ""))
+                + ("; Secure" if secure or self.secure_cookies else ""))
 
     # ---------------------------------------------------------------- access
     def identify(self, headers, ip) -> tuple[dict | None, str | None]:
@@ -469,7 +472,7 @@ class Api:
         if rank(actor["role"]) < rank(role):
             raise Forbidden(f"this needs the {role} role in the project; you are a {actor['role']}")
 
-    def dispatch(self, method, path, query, body, headers, ip="") -> tuple[object, list[str]]:
+    def dispatch(self, method, path, query, body, headers, ip="", secure=False) -> tuple[object, list[str]]:
         """Run one API call. Returns (JSON payload, Set-Cookie values)."""
         for meth, pattern, fn, scope, role, ingest_ok in self.routes:
             if meth != method:
@@ -481,15 +484,24 @@ class Api:
             if actor and actor["via"] == "session" and method != "GET" and not secrets.compare_digest(
                     str(headers.get("X-Hub-CSRF") or ""), actor["csrf"]):
                 raise Forbidden("missing or wrong X-Hub-CSRF header; reload the page")
-            c = Call(self, actor, [urllib.parse.unquote(g) for g in match.groups()], query, body, headers, ip, session)
+            c = Call(self, actor, [urllib.parse.unquote(g) for g in match.groups()], query, body, headers, ip, session,
+                     secure)
             self.authorize(c, scope, role, ingest_ok)
             if actor and actor.get("renewed"):
-                c.cookies.append(self._cookie(session, SESSION_DAYS * 86400))
+                c.cookies.append(self._cookie(session, SESSION_DAYS * 86400, secure))
             return fn(c), c.cookies
         raise NotFound(f"no route for {method} {path}")
 
 
-def make_handler(api: Api, trust_proxy: bool = False):
+HSTS = {"Strict-Transport-Security": "max-age=31536000"}
+
+
+def make_handler(api: Api, trust_proxy: bool = False, https_proxy: bool = False):
+    """The request handler. ``trust_proxy``: every request comes through a proxy you control, so the client address
+    is read from X-Forwarded-For. ``https_proxy``: this listener is reached only by a local HTTPS proxy (see
+    ``serve``), so the same holds and the browser's side of the connection is HTTPS."""
+    trust_proxy = trust_proxy or https_proxy
+
     class Handler(BaseHTTPRequestHandler):
         server_version = "research-hub"
         sys_version = ""
@@ -504,6 +516,10 @@ def make_handler(api: Api, trust_proxy: bool = False):
             forwarded = self.headers.get("X-Forwarded-For") if trust_proxy else None
             return forwarded.split(",")[-1].strip() if forwarded else self.client_address[0]
 
+        def _secure(self) -> bool:
+            # A proxy that also listens on plain HTTP says so; otherwise what reaches this listener came over HTTPS.
+            return https_proxy and (self.headers.get("X-Forwarded-Proto") or "https").split(",")[-1].strip() != "http"
+
         def _send(self, status, payload=None, raw: bytes | None = None, ctype="application/json", cache=None,
                   cookies=(), headers=SECURITY_HEADERS):
             data = raw if raw is not None else json.dumps(payload, ensure_ascii=False, default=str).encode()
@@ -511,7 +527,7 @@ def make_handler(api: Api, trust_proxy: bool = False):
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", cache or "no-store")
-            for key, value in headers.items():
+            for key, value in {**headers, **(HSTS if self._secure() else {})}.items():
                 self.send_header(key, value)
             for cookie in cookies:
                 self.send_header("Set-Cookie", cookie)
@@ -542,7 +558,8 @@ def make_handler(api: Api, trust_proxy: bool = False):
                 body = json.loads(self.rfile.read(length) or b"{}") if length else {}
                 if not isinstance(body, dict):
                     raise HubError("request body must be a JSON object")
-                payload, cookies = api.dispatch(method, url.path, _qs(url.query), body, self.headers, self._ip())
+                payload, cookies = api.dispatch(method, url.path, _qs(url.query), body, self.headers, self._ip(),
+                                                secure=self._secure())
                 self._send(HTTPStatus.OK, payload, cookies=cookies)
             except HubError as e:
                 self._send(e.status, {"error": str(e), "kind": type(e).__name__})
@@ -630,9 +647,15 @@ def _index_after_upgrade(store):
             print(f"[hub] {job.__name__} failed: {e!r}", flush=True)
 
 
-def serve(home, host="127.0.0.1", port=6230, public_url=None):
-    """Run the hub. Behind a TLS proxy set HUB_TRUST_PROXY=1 so cookies are marked Secure and client IPs are read
-    from X-Forwarded-For."""
+def serve(home, host="127.0.0.1", port=6230, public_url=None, proxy_port=None, proxy_host=None):
+    """Run the hub.
+
+    ``proxy_port`` opens a second listener for a local HTTPS proxy (Tailscale Serve, Caddy, a tunnel). Requests
+    arriving there are treated as HTTPS: their cookies are marked Secure and the client address is read from
+    X-Forwarded-For. The main port stays as it is, so one hub serves a trusted network over HTTP and everyone else
+    over HTTPS. Keep that listener on this machine only (the default): whoever can reach it can claim any address.
+
+    HUB_TRUST_PROXY=1 instead declares that the main port itself is reachable only through an HTTPS proxy."""
     store = Store(home)
     bootstrap(store)
     behind_proxy = os.environ.get("HUB_TRUST_PROXY", "") not in ("", "0")
@@ -640,6 +663,12 @@ def serve(home, host="127.0.0.1", port=6230, public_url=None):
     httpd = ThreadingHTTPServer((host, port), make_handler(api, trust_proxy=behind_proxy))
     base = (public_url or f"http://{'localhost' if host in ('0.0.0.0', '127.0.0.1') else host}:{port}").rstrip("/")
     print(f"[hub] serving {store.db.home} on {host}:{port}", flush=True)
+    if proxy_port:
+        proxied = ThreadingHTTPServer((proxy_host or "127.0.0.1", int(proxy_port)), make_handler(api, https_proxy=True))
+        threading.Thread(target=proxied.serve_forever, daemon=True).start()
+        httpd.proxied = proxied
+        print(f"[hub] for a local HTTPS proxy: {proxy_host or '127.0.0.1'}:{proxied.server_port} "
+              "(`hub remote setup` points Tailscale at it)", flush=True)
     threading.Thread(target=_index_after_upgrade, args=(store,), daemon=True).start()
     if api.setup_code:
         print(f"[hub] first run: create the admin account at\n      {base}/#/setup?code={api.setup_code}", flush=True)

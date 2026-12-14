@@ -159,7 +159,46 @@ def _fmt_run(r):
 # ------------------------------------------------------------- local commands
 def cmd_serve(a):
     from .server import serve
-    serve(a.home, a.host, a.port, a.public_url)
+    serve(a.home, a.host, a.port, a.public_url, a.proxy_port, a.proxy_host)
+
+
+def cmd_remote(a, hub):
+    """Reach the hub from phones and laptops outside its network, over the team's Tailscale network."""
+    from . import remote
+    try:
+        if a.sub == "setup":
+            url = remote.setup(a.port, replace=a.replace)
+            saved = _save_remote(hub, url)
+            print(f"\nThe hub is reachable at {url}\n")
+            print(remote.PHONE_STEPS.format(url=url))
+            if not saved:
+                print(f"\nTo show this address inside the hub, a site admin runs: hub remote setup --port {a.port}")
+        elif a.sub == "off":
+            remote.off()
+            _save_remote(hub, "")
+        else:
+            me, now = remote.machine(), remote.served()
+            url = f"https://{me['name']}"
+            if not now:
+                print(f"Not set up: Tailscale serves nothing at {url}. Run `hub remote setup`.")
+                return 1
+            ok = remote._health(url, timeout=20).get("https")
+            print(f"{url} -> {now['target']}" + (" (PUBLIC through Funnel)" if now["public"] else " (private)"))
+            print("The hub answers there." if ok else "The hub does not answer there from this machine.")
+            return 0 if ok and not now["public"] else 1
+    except remote.RemoteError as e:
+        print(f"hub: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def _save_remote(hub, url) -> bool:
+    """Record the address in the hub's settings, when this machine is signed in as a site admin."""
+    try:
+        hub.patch("/api/admin/settings", {"remote_url": url})
+        return True
+    except (HubRequestError, OSError):
+        return False
 
 
 def _password(prompt="Password: "):
@@ -801,7 +840,21 @@ def build_parser():
                    help="address to listen on; 0.0.0.0 to accept connections from other machines")
     s.add_argument("--port", type=int, default=int(os.environ.get("HUB_PORT", 6230)))
     s.add_argument("--public-url", default=os.environ.get("HUB_PUBLIC_URL"), help="address people use, for printed links")
+    s.add_argument("--proxy-port", type=int, default=int(os.environ.get("HUB_PROXY_PORT") or 0) or None,
+                   help="a second port for a local HTTPS proxy such as Tailscale Serve (see `hub remote setup`)")
+    s.add_argument("--proxy-host", default=os.environ.get("HUB_PROXY_HOST"),
+                   help="address of that second port (default 127.0.0.1: this machine only)")
     s.set_defaults(fn=cmd_serve, local=True)
+    remote = sub.add_parser("remote", help="reach the hub from phones and laptops outside its network, privately "
+                                           "over Tailscale (run on the hub's machine)")
+    rs = remote.add_subparsers(dest="sub", required=True)
+    s = rs.add_parser("setup", help="give the hub a private HTTPS address on your Tailscale network")
+    s.add_argument("--port", type=int, default=int(os.environ.get("HUB_PROXY_PORT") or 6231),
+                   help="the hub's --proxy-port on this machine (default $HUB_PROXY_PORT or 6231)")
+    s.add_argument("--replace", action="store_true", help="take over the address if this machine serves something else there")
+    rs.add_parser("status", help="the address, what it points at, and whether the hub answers there")
+    rs.add_parser("off", help="stop serving the hub on the Tailscale network")
+    remote.set_defaults(fn=cmd_remote)
     admin = sub.add_parser("admin", help="manage accounts directly in the hub's database (run on the server)")
     admin.add_argument("--home", default=DEFAULT_HOME)
     ads = admin.add_subparsers(dest="sub", required=True)

@@ -12,6 +12,8 @@ services:
     restart: unless-stopped
     ports:
       - "${HUB_BIND:-127.0.0.1}:${HUB_PORT:-6230}:6230"
+      # For a local HTTPS proxy (`hub remote setup`): this machine only. Without HUB_PROXY_PORT Docker picks a free port.
+      - "127.0.0.1:${HUB_PROXY_PORT:-}:6231"
     volumes:
       - "${HUB_DATA:-hub-data}:/data"
     environment:

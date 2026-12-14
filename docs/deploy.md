@@ -40,6 +40,47 @@ HUB_TRUST_PROXY=1 HUB_PUBLIC_URL=https://hub.example.org hub serve --home /srv/r
 anyone can claim any address and slip past the sign-in throttling). On a trusted private network you can
 instead run `hub serve --host 0.0.0.0` without TLS; anyone on that network can then observe traffic.
 
+To keep plain HTTP on a trusted network and add HTTPS for everyone else, use the second listener described under
+"Phones and laptops outside your network" instead of `HUB_TRUST_PROXY`.
+
+## Phones and laptops outside your network
+
+To open the hub from anywhere without putting it on the internet, put it on a [Tailscale](https://tailscale.com)
+network: a private network between the devices your team signs in. People on your own network keep using the
+address they have.
+
+On the hub's machine, once:
+
+```bash
+hub serve --host 0.0.0.0 --proxy-port 6231        # the hub, with a second port for the HTTPS proxy
+curl -fsSL https://tailscale.com/install.sh | sh   # install Tailscale
+sudo tailscale up                                  # sign this machine in to your Tailscale network
+hub remote setup                                   # give the hub a private HTTPS address
+```
+
+`hub remote setup` prints the address, `https://<machine>.<network>.ts.net`, and records it in the hub when you
+are signed in as a site admin (`hub login`). If something is missing it says what, and where to fix it: Tailscale
+not installed or not signed in, HTTPS certificates not yet enabled for the network (one switch on Tailscale's DNS
+page), or this user not allowed to change what the machine serves (`sudo tailscale set --operator=$USER`).
+`hub remote status` shows the address and whether the hub answers there; `hub remote off` takes it away.
+
+On each phone or laptop: install the Tailscale app, sign in to the same network, open the address and sign in to
+the hub. With Docker, set `HUB_PROXY_PORT=6231` in `.env` and run `hub remote setup` on the host.
+
+How it stays safe:
+
+- Only devices signed in to your Tailscale network can open the address. `hub remote setup` uses Tailscale Serve,
+  which is private, and refuses to run while the machine publishes that address with Tailscale Funnel.
+- `--proxy-port` is a second listener on `127.0.0.1`, reachable only by a proxy on the same machine. Requests
+  arriving there are treated as HTTPS: session cookies are marked `Secure`, browsers are told to stay on HTTPS, and
+  the client address comes from `X-Forwarded-For`. The hub's ordinary port ignores those headers, so nobody on
+  your network can claim another address.
+- A device on the Tailscale network still needs a hub account. Remove a lost device from the network on
+  Tailscale's admin page.
+
+Any other HTTPS proxy on the same machine can use the second listener the same way, for example Caddy with
+`reverse_proxy 127.0.0.1:6231`, while your own network keeps plain HTTP on the main port.
+
 ## Docker
 
 The repository's `docker-compose.yml` works unchanged on any machine with Docker:

@@ -32,7 +32,7 @@ SIGNUP_MODES = ("invite", "approval", "open")
 EMAIL = re.compile(r"[^@\s]{1,64}@[^@\s]{1,190}\.[^@\s]{2,24}")
 SESSION_DAYS = 30
 SCRYPT = {"n": 2 ** 15, "r": 8, "p": 3}  # OWASP-listed scrypt parameters; about 0.2 s per check
-DEFAULT_SETTINGS = {"site_name": "Research Hub", "signup": "invite", "create_projects": "anyone"}
+DEFAULT_SETTINGS = {"site_name": "Research Hub", "signup": "invite", "create_projects": "anyone", "remote_url": ""}
 
 
 def _later(**delta) -> str:
@@ -114,6 +114,11 @@ class Accounts:
             current["signup"] = choice(data["signup"], SIGNUP_MODES, "signup")
         if "create_projects" in data:
             current["create_projects"] = choice(data["create_projects"], ("anyone", "admins"), "create_projects")
+        if "remote_url" in data:  # the HTTPS address the hub has outside its own network (`hub remote setup`)
+            url = text(data, "remote_url", required=False, limit=200).rstrip("/")
+            if url and not re.fullmatch(r"https://[A-Za-z0-9.-]+(:\d+)?", url):
+                raise HubError("remote_url must look like https://name.example.org")
+            current["remote_url"] = url
         with self.connect(write=True) as conn:
             conn.execute("INSERT OR REPLACE INTO meta VALUES('settings', ?)", (json.dumps(current),))
             self._audit(conn, actor, "settings.update", detail=json.dumps(current))

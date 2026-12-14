@@ -9,6 +9,13 @@
   and when each resets. Agents on the same login share the figures, and any one's turn refreshes them. The figures
   are what the tool reported at that login's last turn; Gemini CLI reports none.
 
+- **Private remote access.** `hub remote setup` gives the hub an HTTPS address on your Tailscale network, so phones
+  and laptops that joined it can open the hub from anywhere while the internet cannot see it. `hub remote status`
+  and `hub remote off` go with it. See "Phones and laptops outside your network" in `docs/deploy.md`.
+- **A second listener for a local HTTPS proxy:** `hub serve --proxy-port N` (`HUB_PROXY_PORT`; the Docker image
+  listens on 6231 and Compose publishes it on `127.0.0.1` only). Requests arriving there are treated as HTTPS, so
+  one hub serves a trusted network over HTTP and everyone else over HTTPS, each with correct cookies.
+
 ### Changed
 
 - The runner now asks Claude Code for line-by-line output (`--output-format stream-json --verbose`), which is
