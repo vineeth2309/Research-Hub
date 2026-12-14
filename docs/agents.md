@@ -223,8 +223,14 @@ A new model is used from the agent's next turn, in the same session. Compacting 
 
 The card and `hub agent show` also list the usage limits of the login the agent's tool runs on: how much of each
 window (5-hour, weekly) is spent and when it resets. Claude Code and Codex report these with every turn; Gemini CLI
-does not. Agents that share a login share its limits, so one agent's turn refreshes the figures for all of them.
-They are as fresh as that login's last turn, and anything else you run on the same login counts against them too.
+does not. Agents that share a login share its limits, and anything else you run on the same login counts against
+them too. So the runner also keeps the figures current between turns: every few seconds it reads what the tool
+keeps on the machine for any of its sessions, and when someone opens the card (and every ten minutes otherwise) it
+asks the tool itself, with `claude -p /usage` or Codex's `account/rateLimits/read`. Neither calls a model, so
+neither spends usage. The card says how old the figures are. Use of the login on another machine shows the next
+time the tool is asked. An agent given a `pool` of its own is treated as a separate login and shows only what its
+own turns report. In the runner config, `limits_every` (10) is the seconds between looks at the tool's files and
+`limits_ask_every` (600) the seconds between asking the tool when nobody looks; 0 asks only when someone does.
 Claude Code compacts in place; Codex and Gemini CLI cannot compact on request, so the agent saves its notes and starts
 a fresh session that reads them. A setting on the hub wins over `model` / `effort` in the runner config.
 

@@ -38,6 +38,9 @@ AGENT_ACTIONS = ("compact", "fresh")
 PRESENCE_STALE = 180  # seconds without a report from its runner before an agent shows as offline
 BODY_LIMIT = 4000
 _arrived = threading.Condition()  # notified whenever a delivery is queued, so waiting claims return at once
+_asked = threading.Condition()  # guards _wanted; notified when someone asks for an agent's usage limits afresh
+_wanted: dict[tuple, float] = {}  # (hub, agent) -> when its runner was last asked to look the limits up again
+ASK_EVERY = 15.0  # seconds: the least time between two such requests for one agent
 
 
 def _later(seconds: float) -> str:
@@ -320,6 +323,43 @@ class Wakes:
         with _arrived:
             _arrived.notify_all()
         return {"id": cur.lastrowid, "agent": name, "action": action, "status": "queued"}
+
+    def ask_limits(self, actor, project, name) -> dict:
+        """Someone looking at an agent asks its runner for the current usage limits of the agent's login. The runner
+        asks the agent's tool, which costs no usage; the new figures arrive with its next status report."""
+        with self.connect() as conn:
+            found = conn.execute("SELECT p.kind FROM memberships m JOIN participants p ON p.name=m.participant "
+                                 "WHERE m.project=? AND p.name=?", (project, name)).fetchone()
+        if not found or found["kind"] != "agent":
+            raise NotFound(f"no agent {name!r} in this project")
+        key, ts = (str(self.db.path), name), time.monotonic()
+        with _asked:
+            last = _wanted.get(key)
+            if last is not None and abs(last) + ASK_EVERY > ts:
+                return {"agent": name, "asked": False}  # asked a moment ago: that answer is on its way
+            _wanted[key] = ts  # positive: waiting for its runner; negative: its runner took it
+            _asked.notify_all()
+        return {"agent": name, "asked": True}
+
+    def runner_requests(self, actor, agents, wait=0.0) -> dict:
+        """What people asked a runner to do for its agents outside their turns, waiting up to ``wait`` seconds for a
+        request: {"limits": [agents whose login's usage limits to look up again]}."""
+        agents = sorted({str(a) for a in agents or []})
+        if not agents or len(agents) > 200:
+            raise HubError("name 1 to 200 agents")
+        with self.connect() as conn:
+            self._check_runner(conn, actor, agents)
+        deadline = time.monotonic() + max(0.0, min(float(wait), MAX_WAIT))
+        home = str(self.db.path)
+        with _asked:
+            while True:
+                names = [a for a in agents if _wanted.get((home, a), -1.0) > 0]
+                left = deadline - time.monotonic()
+                if names or left <= 0:
+                    for a in names:
+                        _wanted[(home, a)] = -_wanted[(home, a)]
+                    return {"limits": names}
+                _asked.wait(left)
 
     def delivery_log(self, actor, agents, limit=50) -> list[dict]:
         """Recent deliveries for agents the caller owns (or is): what woke them, and what happened."""

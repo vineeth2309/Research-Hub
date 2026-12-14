@@ -346,7 +346,7 @@ FAKE_AGENT = textwrap.dedent('''
 def _runner(site, tmp_path, agents: dict, **defaults):
     (tmp_path / "owner.key").write_text(site.ada_key)
     cfg = {"hub": site.url, "token_file": str(tmp_path / "owner.key"), "state_dir": str(tmp_path / "state"),
-           "defaults": {"coalesce": 0, "env": ["PYTHONPATH"], **defaults}, "agents": {}}
+           "limits_ask_every": defaults.pop("limits_ask_every", 0), "defaults": {"coalesce": 0, "env": ["PYTHONPATH"], **defaults}, "agents": {}}
     for name, extra in agents.items():
         (tmp_path / f"{name}.key").write_text(site.keys[name])
         cfg["agents"][name] = {"runtime": "command", "project": "demo", "workdir": str(tmp_path / name),
@@ -1083,3 +1083,209 @@ def test_usage_limits_of_a_login_show_on_every_agent_that_uses_it(site, tmp_path
     again, _ = _runner(site, tmp_path, agents)
     assert [w["used"] for w in again.limits["claude"]["windows"]] == [100.0, 70.0]
     assert [w["used"] for w in again.limits["codex"]["windows"]] == [41.0, 65.0]
+
+
+# ---- the same limits between turns: what the tools keep on the machine, and asking them
+
+def _cached(five, week, at, account="acct-1", reset="2099-01-01T00:00:00.5+00:00"):
+    return {"fetchedAtMs": int(at * 1000), "accountUuid": account, "utilization": {
+        "five_hour": {"utilization": round(five), "utilization_precise": five, "resets_at": reset},
+        "seven_day": {"utilization": round(week), "utilization_precise": week, "resets_at": reset},
+        "seven_day_other": None, "limits": [{"kind": "session", "percent": 1}]}}
+
+
+def _session_line(used, at, limit_id="codex"):
+    sides = {"primary": {"used_percent": used, "window_minutes": 300, "resets_at": 4070908800},
+             "secondary": {"used_percent": 65.0, "window_minutes": 10080, "resets_at": 4070908800}}
+    limits = {"limit_id": limit_id, "plan_type": "plus", **(sides if limit_id == "codex" else {"primary": None, "secondary": None})}
+    return json.dumps({"timestamp": at, "type": "event_msg", "payload": {"type": "token_count", "rate_limits": limits}}) + "\n"
+
+
+def test_limits_are_read_from_what_the_tools_keep_on_the_machine(tmp_path, monkeypatch):
+    from research_hub import agentinfo
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    agentinfo._seen.clear()
+    assert agentinfo.login_limits("claude") == {} and agentinfo.login_limits("codex") == {}
+    assert agentinfo.login_limits("gemini") == {}
+
+    got = agentinfo.claude_cached_limits({"oauthAccount": {"accountUuid": "acct-1"},
+                                          "cachedUsageUtilization": _cached(92.2, 73.5, 1797256590.4)})
+    assert got["at"] == "2026-12-14T13:56:30+00:00" and got["status"] == "allowed"
+    assert [(w["key"], w["minutes"], w["used"], w["resets"]) for w in got["windows"]] == [
+        ("five_hour", 300, 92.2, "2099-01-01T00:00:00+00:00"), ("seven_day", 10080, 73.5, "2099-01-01T00:00:00+00:00")]
+    full = agentinfo.claude_cached_limits({"cachedUsageUtilization": _cached(100, 73.5, 1797256590)})
+    assert full["status"] == "rejected" and [w["status"] for w in full["windows"]] == ["rejected", "allowed"]
+    # figures another account left behind are not this login's
+    assert agentinfo.claude_cached_limits({"oauthAccount": {"accountUuid": "acct-2"},
+                                           "cachedUsageUtilization": _cached(92.2, 73.5, 1797256590)}) == {}
+    for junk in (None, [], {}, {"cachedUsageUtilization": 3}, {"cachedUsageUtilization": {"utilization": {}}},
+                 {"cachedUsageUtilization": {"fetchedAtMs": "x", "utilization": {"five_hour": {"utilization": 3}}}},
+                 {"cachedUsageUtilization": {"fetchedAtMs": 5, "utilization": {"five_hour": {"utilization": True}}}}):
+        assert agentinfo.claude_cached_limits(junk) == {}
+
+    # the file is read again only once it changed; one caught half-written keeps the last good reading
+    path = tmp_path / ".claude.json"
+    path.write_text(json.dumps({"cachedUsageUtilization": _cached(40, 60, 1797256590)}))
+    assert [w["used"] for w in agentinfo.login_limits("claude")["windows"]] == [40.0, 60.0]
+    path.write_text('{"cachedUsageUtilization": {"fetchedAtMs": 17972')
+    os.utime(path, (time.time() + 5, time.time() + 5))
+    assert [w["used"] for w in agentinfo.login_limits("claude")["windows"]] == [40.0, 60.0]
+    path.write_text(json.dumps({"cachedUsageUtilization": _cached(41, 60, 1797256650)}))
+    os.utime(path, (time.time() + 10, time.time() + 10))
+    assert [w["used"] for w in agentinfo.login_limits("claude")["windows"]] == [41.0, 60.0]
+    other = tmp_path / "other-login"
+    other.mkdir()
+    (other / ".claude.json").write_text(json.dumps({"cachedUsageUtilization": _cached(7, 8, 1797256650)}))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(other))
+    assert [w["used"] for w in agentinfo.login_limits("claude")["windows"]] == [7.0, 8.0]
+
+    # Codex: the newest figures of any session on the machine, skipping entries that carry none
+    day = tmp_path / ".codex" / "sessions" / "2026" / "12" / "14"
+    day.mkdir(parents=True)
+    (day / "rollout-a-one.jsonl").write_text(_session_line(30.0, "2026-12-14T10:00:00.000Z"))
+    (day / "rollout-b-two.jsonl").write_text("not json\n" + _session_line(55.0, "2026-12-14T12:00:00.000Z")
+                                             + _session_line(0, "2026-12-14T12:00:05.000Z", "premium"))
+    (day / "rollout-c-three.jsonl").write_text(_session_line(0, "2026-12-14T12:30:00.000Z", "premium"))
+    got = agentinfo.login_limits("codex")
+    assert ([w["used"] for w in got["windows"]], got["at"], got["plan"]) == ([55.0, 65.0], "2026-12-14T12:00:00+00:00", "plus")
+
+
+FAKE_CLAUDE_USAGE = textwrap.dedent('''\
+    #!/usr/bin/env python3
+    """Stands in for Claude Code. `/usage` calls no model: it leaves the figures of $USAGE in ~/.claude.json, as
+    the real one does. Any other prompt is a turn that reports the limits in $LIMITS."""
+    import json, os, pathlib, sys, time
+    args = sys.argv[1:]
+    if args[:2] == ["-p", "/usage"]:
+        used = json.loads(pathlib.Path(os.environ["USAGE"]).read_text())
+        with open(os.environ["ASKED"], "a") as f:
+            f.write("claude\\n")
+        cached = {"fetchedAtMs": int(time.time() * 1000), "utilization": {
+            "five_hour": {"utilization_precise": used[0], "resets_at": "2099-01-01T00:00:00+00:00"},
+            "seven_day": {"utilization_precise": used[1], "resets_at": "2099-01-01T00:00:00+00:00"}}}
+        (pathlib.Path.home() / ".claude.json").write_text(json.dumps({"cachedUsageUtilization": cached}))
+        print(json.dumps({"result": "Current session: ..."}))
+        sys.exit(0)
+    sid = "sess-" + os.environ["HUB_AGENT"]
+    print(json.dumps({"type": "rate_limit_event", "rate_limit_info": json.loads(pathlib.Path(os.environ["LIMITS"]).read_text())}))
+    print(json.dumps({"type": "result", "result": "ok", "session_id": sid}))
+''')
+
+FAKE_CODEX_USAGE = textwrap.dedent('''\
+    #!/usr/bin/env python3
+    """Stands in for `codex app-server`: answers account/rateLimits/read with the figures of $CODEX_USAGE."""
+    import json, os, pathlib, sys
+    assert sys.argv[1:] == ["app-server"]
+    for line in sys.stdin:
+        msg = json.loads(line)
+        if msg.get("method") == "initialize":
+            print(json.dumps({"id": msg["id"], "result": {}}), flush=True)
+            print(json.dumps({"method": "account/updated", "params": {}}), flush=True)
+        if msg.get("method") == "account/rateLimits/read":
+            used = json.loads(pathlib.Path(os.environ["CODEX_USAGE"]).read_text())
+            with open(os.environ["ASKED"], "a") as f:
+                f.write("codex\\n")
+            print(json.dumps({"id": msg["id"], "result": {"rateLimits": {
+                "limitId": "codex", "planType": "plus", "rateLimitReachedType": None,
+                "primary": {"usedPercent": used[0], "windowDurationMins": 300, "resetsAt": 4070908800},
+                "secondary": {"usedPercent": used[1], "windowDurationMins": 10080, "resetsAt": 4070908800}}}}), flush=True)
+''')
+
+
+def test_limits_follow_use_outside_the_hub_and_refresh_when_someone_looks(site, tmp_path, monkeypatch):
+    from research_hub import agentinfo, wakes
+    home, bin_dir = tmp_path / "home", tmp_path / "bin"
+    for d in (home, bin_dir):
+        d.mkdir()
+    for tool, text in (("claude", FAKE_CLAUDE_USAGE), ("codex", FAKE_CODEX_USAGE)):
+        (bin_dir / tool).write_text(text)
+        (bin_dir / tool).chmod(0o755)
+    usage, codex_usage, turn, asked = (tmp_path / n for n in ("usage.json", "codex-usage.json", "turn.json", "asked"))
+    usage.write_text("[20, 50]")
+    codex_usage.write_text("[11, 22]")
+    asked.write_text("")
+    for name, value in (("HOME", home), ("PATH", f"{bin_dir}:{os.environ['PATH']}"), ("USAGE", usage),
+                        ("CODEX_USAGE", codex_usage), ("LIMITS", turn), ("ASKED", asked)):
+        monkeypatch.setenv(name, str(value))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.setattr(wakes, "ASK_EVERY", 5)
+    agentinfo._seen.clear()
+    for name in ("scout", "pilot", "coder", "apart", "plain"):
+        site.agent(name)
+    env = ["LIMITS"]
+    agents = {"scout": {"runtime": "claude", "env": env}, "pilot": {"runtime": "claude", "env": env},
+              "coder": {"runtime": "codex"}, "apart": {"runtime": "claude", "env": env, "pool": "another-login"},
+              "plain": {}}
+    (tmp_path / "owner.key").write_text(site.ada_key)
+    r, lines = _runner(site, tmp_path, agents)
+    r.limits_every = 0.3
+    t = threading.Thread(target=r.run, daemon=True)
+    t.start()
+    member = lambda n: next(m for m in site.ada.get("/api/members") if m["name"] == n)  # noqa: E731
+    limits = lambda n: ((member(n)["presence"] or {}).get("info") or {}).get("limits") or {}  # noqa: E731
+    used = lambda n: [w["used"] for w in limits(n).get("windows") or []]  # noqa: E731
+    calls = lambda: asked.read_text().split()  # noqa: E731
+    try:
+        _wait(lambda: member("scout")["presence"] and member("coder")["presence"])
+        assert used("scout") == [] and calls() == []  # nothing known, and nothing asked unless someone looks
+
+        # the login is used outside the hub: its tool notes the figures down, and the hub shows them with no turn
+        (home / ".claude.json").write_text(json.dumps({"cachedUsageUtilization": _cached(30, 51, time.time() - 20)}))
+        _wait(lambda: used("scout") == [30.0, 51.0] and used("pilot") == [30.0, 51.0])
+        assert limits("scout")["login"] == "claude" and limits("pilot")["shared"] == ["scout"]
+        assert used("apart") == []  # an agent on a login of its own is not given this machine's figures
+        day = home / ".codex" / "sessions" / "2026" / "12" / "14"
+        day.mkdir(parents=True)
+        (day / "rollout-x-someone.jsonl").write_text(_session_line(33.0, "2026-12-14T12:00:00.000Z"))
+        _wait(lambda: used("coder") == [33.0, 65.0])
+        assert calls() == []
+
+        # someone opens an agent's card: its runner asks the tool, which calls no model
+        usage.write_text("[42, 52]")
+        assert site.ada.post("/api/members/pilot/limits") == {"agent": "pilot", "asked": True}
+        assert site.ada.post("/api/members/pilot/limits") == {"agent": "pilot", "asked": False}  # asked a moment ago
+        _wait(lambda: used("scout") == [42.0, 52.0] and used("pilot") == [42.0, 52.0])
+        assert calls() == ["claude"] and used("coder") == [33.0, 65.0]
+        assert site.ada.post("/api/members/scout/limits")["asked"]  # the same login again so soon: its tool is not asked twice
+        codex_usage.write_text("[77, 88]")
+        assert site.ada.post("/api/members/coder/limits")["asked"]
+        _wait(lambda: used("coder") == [77.0, 88.0])
+        assert limits("coder")["plan"] == "plus" and calls() == ["claude", "codex"]
+        # nothing to ask for these, and no error either
+        assert site.ada.post("/api/members/apart/limits")["asked"] and site.ada.post("/api/members/plain/limits")["asked"]
+        for bad in ("ada", "nobody"):
+            with pytest.raises(hubclient.HubRequestError) as e:
+                site.ada.post(f"/api/members/{bad}/limits")
+            assert e.value.status == 404
+        with pytest.raises(hubclient.HubRequestError) as e:  # only an agent's runner hears what was asked of it
+            site.hub(site.keys["plain"]).post("/api/agents/requests", {"agents": ["scout"]})
+        assert e.value.status == 403
+        time.sleep(1.5)
+        assert calls() == ["claude", "codex"]
+
+        # a turn still brings its own figures, and older figures on the machine do not take their place
+        turn.write_text(json.dumps({"status": "allowed", "unifiedWindows": {
+            "five_hour": {"utilization": 0.6, "resetsAt": 4070908800, "status": "allowed"},
+            "seven_day": {"utilization": 0.7, "resetsAt": 4070908800, "status": "allowed"}}}))
+        site.ada.post("/api/channels/general/messages", {"body": "@scout hi"})
+        _wait(lambda: used("pilot") == [60.0, 70.0])
+        (home / ".claude.json").write_text(json.dumps({"cachedUsageUtilization": _cached(10, 10, time.time() - 600)}))
+        time.sleep(1.5)
+        assert used("pilot") == [60.0, 70.0]
+        assert not [line for line in lines if "usage limits" in line]
+    finally:
+        r.stop.set()
+        t.join(timeout=30)
+
+    # with nobody looking, a runner still asks now and then (here: at once, and every second)
+    asked.write_text("")
+    usage.write_text("[81, 82]")
+    again, _ = _runner(site, tmp_path, agents, limits_ask_every=1)
+    t = threading.Thread(target=again.run, daemon=True)
+    t.start()
+    try:
+        _wait(lambda: used("scout") == [81.0, 82.0] and calls().count("claude") >= 2 and "codex" in calls())
+    finally:
+        again.stop.set()
+        t.join(timeout=30)

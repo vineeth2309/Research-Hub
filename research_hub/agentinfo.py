@@ -8,7 +8,10 @@ Each tool already records this; nothing here asks a model anything:
 - Codex: the session file ``~/.codex/sessions/**/rollout-*-<thread>.jsonl`` (model, thinking level, tokens of the
   last request, context window) and ``~/.codex/models_cache.json`` (models and the levels each supports).
 - Usage limits of the login a tool runs on: Claude Code reports them in each turn's output (``rate_limit_event``),
-  Codex in the session file (``rate_limits``). Gemini CLI reports none.
+  Codex in the session file (``rate_limits``). Gemini CLI reports none. Between turns the same figures are read
+  from what the tools keep on the machine for any of their sessions: Claude Code's ``~/.claude.json``
+  (``cachedUsageUtilization``) and the newest Codex session files. On request the tools are asked directly, which
+  takes no model call: ``claude -p /usage`` (it refreshes that file) and Codex's ``account/rateLimits/read``.
 - Gemini CLI: the chat file ``~/.gemini/tmp/*/chats/session-*-<id8>.jsonl`` (model and tokens of each reply) and
   ``gemini --list-models`` (models and their context windows).
 """
@@ -21,6 +24,7 @@ import os
 import re
 import socket
 import subprocess
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -37,16 +41,16 @@ def _home(*parts) -> str:
     return os.path.join(os.path.expanduser("~"), *parts)
 
 
-def _tail_lines(path: str) -> list[dict]:
+def _tail_lines(path: str, tail: int = TAIL) -> list[dict]:
     try:
         with open(path, "rb") as f:
             f.seek(0, os.SEEK_END)
             size = f.tell()
-            f.seek(max(0, size - TAIL))
+            f.seek(max(0, size - tail))
             data = f.read().decode("utf-8", "replace")
     except OSError:
         return []
-    lines = data.splitlines()[1:] if size > TAIL else data.splitlines()  # the first line may be cut
+    lines = data.splitlines()[1:] if size > tail else data.splitlines()  # the first line may be cut
     out = []
     for line in lines:
         try:
@@ -172,6 +176,152 @@ def codex_limits(rate_limits, at: str = "") -> dict:
     return out
 
 
+def _stamp(text) -> str:
+    try:
+        return datetime.fromisoformat(re.sub(r"\.\d+", "", str(text)).replace("Z", "+00:00")).astimezone(timezone.utc).isoformat(
+            timespec="seconds")
+    except ValueError:
+        return ""
+
+
+def _epoch(text) -> float | None:
+    try:  # fractions of a second are dropped: older Pythons read only some ways of writing them
+        return datetime.fromisoformat(re.sub(r"\.\d+", "", str(text)).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def claude_cached_limits(data) -> dict:
+    """The limits Claude Code last fetched for its login and keeps in ``~/.claude.json``. Any Claude Code session on
+    the machine refreshes them, so they also cover use outside the hub's agents. {} when they belong to another
+    account than the one signed in, or are not there (a login by API key has none)."""
+    if not isinstance(data, dict):
+        return {}
+    cached, account = data.get("cachedUsageUtilization"), data.get("oauthAccount")
+    if not isinstance(cached, dict) or not isinstance(cached.get("utilization"), dict):
+        return {}
+    signed_in = account.get("accountUuid") if isinstance(account, dict) else None
+    if cached.get("accountUuid") and signed_in and cached["accountUuid"] != signed_in:
+        return {}
+    try:
+        at = _iso(float(cached.get("fetchedAtMs")) / 1000)
+    except (TypeError, ValueError):
+        at = ""
+    if not at:
+        return {}
+    windows = []
+    for key, minutes in WINDOW_MINUTES.items():
+        w = cached["utilization"].get(key)
+        if not isinstance(w, dict):
+            continue
+        used = w.get("utilization_precise")
+        used = w.get("utilization") if used is None or isinstance(used, bool) else used  # in percent here
+        if used is None or isinstance(used, bool):
+            continue
+        win = _window(key, minutes, used, _epoch(w.get("resets_at")) if w.get("resets_at") else None)
+        if win:
+            win["status"] = "rejected" if win["used"] >= 100 else "allowed"
+            windows.append(win)
+    if not windows:
+        return {}
+    return {"status": "rejected" if any(w["status"] == "rejected" for w in windows) else "allowed",
+            "windows": windows, "at": at}
+
+
+def _codex_file_limits(path: str, tail: int = TAIL) -> dict:
+    for e in reversed(_tail_lines(path, tail)):
+        p = e.get("payload") or {}
+        if isinstance(p, dict) and p.get("type") == "token_count" and p.get("rate_limits"):
+            limits = codex_limits(p["rate_limits"], _stamp(e.get("timestamp") or ""))
+            if limits and limits.get("at"):  # some entries name another limit and carry no windows
+                return limits
+    return {}
+
+
+_seen: dict[str, tuple] = {}  # runtime -> (what the files looked like, the limits read from them)
+
+
+def login_limits(runtime: str) -> dict:
+    """The limits of the login ``runtime`` uses on this machine, as its tool last wrote them down for any session,
+    the hub's or not. Reads files only, and only again once they changed. {} when nothing is known."""
+    try:
+        if runtime == "claude":
+            path = os.path.join(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~"), ".claude.json")
+            mark = (path, os.path.getmtime(path))
+            if _seen.get(runtime, (None,))[0] != mark:
+                with open(path, encoding="utf-8") as f:
+                    _seen[runtime] = (mark, claude_cached_limits(json.load(f)))
+        elif runtime == "codex":
+            found = glob.glob(_home(".codex", "sessions", "*", "*", "*", "rollout-*.jsonl"))
+            stamps = []
+            for p in found:
+                try:
+                    stamps.append((os.path.getmtime(p), p))
+                except OSError:
+                    pass
+            newest = sorted(stamps, reverse=True)[:3]  # sessions in use right now
+            mark = tuple(newest)
+            if _seen.get(runtime, (None,))[0] != mark:
+                read = [_codex_file_limits(p, 512 * 1024) for _, p in newest]
+                _seen[runtime] = (mark, max((r for r in read if r), key=lambda r: r["at"], default={}))
+        else:
+            return {}
+    except (OSError, ValueError):  # no such file, or caught half-written: keep what was read before
+        pass
+    return dict(_seen.get(runtime, (None, {}))[1])
+
+
+def _ask_codex(cwd: str | None, timeout: float) -> dict:
+    """Ask Codex itself (its app server, over stdin and stdout) for the login's limits."""
+    proc = subprocess.Popen(["codex", "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, text=True, cwd=cwd, start_new_session=True)
+    timer = threading.Timer(timeout, proc.kill)
+    timer.start()
+    try:
+        for msg in ({"id": 1, "method": "initialize",
+                     "params": {"clientInfo": {"name": "research-hub", "title": "Research Hub", "version": "1"}}},
+                    {"method": "initialized"}, {"id": 2, "method": "account/rateLimits/read"}):
+            proc.stdin.write(json.dumps({"jsonrpc": "2.0", **msg}) + "\n")
+        proc.stdin.flush()
+        for line in proc.stdout:
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(msg, dict) and msg.get("id") == 2:
+                got = (msg.get("result") or {}).get("rateLimits")
+                if not isinstance(got, dict):
+                    return {}
+                side = lambda w: ({"used_percent": w.get("usedPercent"), "window_minutes": w.get("windowDurationMins"),  # noqa: E731
+                                   "resets_at": w.get("resetsAt")} if isinstance(w, dict) else None)
+                return codex_limits({"primary": side(got.get("primary")), "secondary": side(got.get("secondary")),
+                                     "plan_type": got.get("planType"),
+                                     "rate_limit_reached_type": got.get("rateLimitReachedType")})
+        return {}
+    finally:
+        timer.cancel()
+        proc.kill()
+        proc.wait()
+
+
+def ask_limits(runtime: str, cwd: str | None = None, timeout: float = 45) -> dict:
+    """Ask the tool for the current limits of its login. No model is called, so it costs no usage; it takes a few
+    seconds. {} when the tool cannot say."""
+    try:
+        if runtime == "claude":
+            # /usage answers on the machine and leaves the figures it fetched in ~/.claude.json
+            subprocess.run(["claude", "-p", "/usage", "--no-session-persistence", "--strict-mcp-config",
+                            "--setting-sources", "project", "--output-format", "json"], cwd=cwd, timeout=timeout,
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           start_new_session=True)
+            return login_limits(runtime)
+        if runtime == "codex":
+            return _ask_codex(cwd, timeout)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    return {}
+
+
 # ---- what the last turn ran on
 
 def last_turn(runtime: str, session: str | None, result_usage: dict | None = None) -> dict:
@@ -226,13 +376,7 @@ def _codex(session: str) -> dict:
     for e in reversed(_tail_lines(path)):
         p = e.get("payload") or {}
         if not limits and p.get("type") == "token_count" and p.get("rate_limits"):
-            stamp = str(e.get("timestamp") or "")
-            try:
-                stamp = datetime.fromisoformat(stamp.replace("Z", "+00:00")).astimezone(timezone.utc).isoformat(
-                    timespec="seconds")
-            except ValueError:
-                stamp = ""
-            limits = codex_limits(p["rate_limits"], stamp)
+            limits = codex_limits(p["rate_limits"], _stamp(e.get("timestamp") or ""))
         if used is None and p.get("type") == "token_count" and p.get("info"):
             last = p["info"].get("last_token_usage") or {}
             used = int(last.get("input_tokens", 0)) + int(last.get("output_tokens", 0))

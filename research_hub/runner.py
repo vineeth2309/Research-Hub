@@ -190,7 +190,8 @@ def load_config(path, lenient: bool = False) -> dict:
         raise ConfigError("no [agents.<name>] in the config")
     state_dir = _path(cfg.get("state_dir") or "~/.local/state/research-hub-runner")
     return {"hub": url, "token": token, "state_dir": state_dir, "agents": agents, "skipped": skipped,
-            "stop_grace": float(cfg.get("stop_grace", 300)), "token_file": _path(cfg["token_file"]) if cfg.get("token_file") else None, "path": path}
+            "stop_grace": float(cfg.get("stop_grace", 300)), "limits_every": float(cfg.get("limits_every", 10)),
+            "limits_ask_every": float(cfg.get("limits_ask_every", 600)), "token_file": _path(cfg["token_file"]) if cfg.get("token_file") else None, "path": path}
 
 
 def _agent_spec(name: str, a: dict) -> AgentSpec:
@@ -575,6 +576,11 @@ class Runner:
         self.chosen: dict[str, dict] = {}  # agent -> the model / thinking level its owner picked on the hub
         self.windows: dict[str, int] = {}  # model -> context window, as the tool last reported it
         self._status_sent = 0.0
+        self._limits_read = 0.0
+        self.limits_every = float(config.get("limits_every", 10))  # seconds between looks at what the tools keep
+        # seconds between asking each tool for its login's limits when nobody asked; 0: only when someone does
+        self.limits_ask_every = float(config.get("limits_ask_every", 600))
+        self._limits_asked: dict[str, float] = {}  # login -> when its tool was last asked
         self._status_dirty = threading.Event()
         self.threads: dict[str, threading.Thread] = {}
         self.bin = self._hub_command(config["state_dir"] / "bin")
@@ -703,6 +709,8 @@ class Runner:
             old = self.limits.get(pool) or {}
             if old.get("at", "") > limits.get("at", "") or old == limits:
                 return
+            same = not limits.get("partial") and {k: v for k, v in old.items() if k != "at"} == {
+                k: v for k, v in limits.items() if k != "at"}
             if limits.get("partial"):  # only the window that ran out: keep what is known about the others
                 named = {w["key"] for w in limits["windows"]}
                 rest = [w for w in old.get("windows") or [] if w["key"] not in named]
@@ -716,7 +724,64 @@ class Runner:
                 tmp.replace(self.limits_path)
             except OSError:
                 pass
-        self._status_dirty.set()
+        if not same:  # the same figures, read again later: the once-a-minute report carries the new time
+            self._status_dirty.set()
+
+    def _watch_limits(self):
+        """Between turns, take the limits from what the tools keep on this machine. They change with any use of
+        the login here, also outside the hub, so people do not see figures from an agent's last turn only."""
+        if time.time() - self._limits_read < self.limits_every:
+            return
+        self._limits_read = time.time()
+        for runtime in sorted({s.runtime for s in self.agents.values() if s.pool == s.runtime} & {"claude", "codex"}):
+            try:
+                self._note_limits(runtime, agentinfo.login_limits(runtime))
+            except Exception as e:  # what people see must never stop the runner
+                if not getattr(self, "_limits_warned", False):
+                    self._limits_warned = True
+                    self.log(f"cannot read the usage limits {runtime} keeps on this machine: {e}")
+
+    def _logins(self, names=None) -> list[str]:
+        """The logins whose limits the tools on this machine can tell: agents on their tool's own login."""
+        return sorted({s.runtime for n, s in self.agents.items() if s.pool == s.runtime and (names is None or n in names)}
+                      & {"claude", "codex"})
+
+    def _ask_limits(self, runtime: str, least: float = 20.0):
+        """Ask a tool for its login's current limits. It calls no model; at most once every ``least`` seconds."""
+        if time.time() - self._limits_asked.get(runtime, 0) < least:
+            return
+        self._limits_asked[runtime] = time.time()
+        try:
+            self._note_limits(runtime, agentinfo.ask_limits(runtime, str(self.cfg["state_dir"])))
+        except Exception as e:  # what people see must never stop the runner
+            self.log(f"could not ask {runtime} for its usage limits: {e}")
+
+    def requests_loop(self):
+        """Look limits up again when someone opens an agent's card on the hub, and every ``limits_ask_every``
+        seconds otherwise (so also once at the start: figures kept from an earlier run may be old). Runs beside
+        the agents' turns and never waits for them."""
+        wait_for_hub = 0.0
+        while not self.stop.is_set():
+            asked = []
+            if self.agents and time.time() >= wait_for_hub:
+                try:
+                    got = self.hub(timeout=self.wait + 35).post("/api/agents/requests",
+                                                                {"agents": sorted(self.agents), "wait": self.wait})
+                    asked = self._logins(set(got.get("limits") or []))
+                except HubRequestError as e:
+                    # a hub from before this request existed: keep to the timed look-ups
+                    wait_for_hub = time.time() + (600 if e.status in (404, 405) else 15)
+                except OSError:
+                    wait_for_hub = time.time() + 15
+            else:
+                self.stop.wait(min(self.wait, 5))
+            if self.stop.is_set():
+                return
+            for runtime in asked:
+                self._ask_limits(runtime)
+            if self.limits_ask_every > 0:
+                for runtime in self._logins():
+                    self._ask_limits(runtime, self.limits_ask_every)
 
     def _info_for(self, name: str) -> dict:
         info = dict(self.info[name])
@@ -1056,6 +1121,7 @@ class Runner:
         seen = path.stat().st_mtime if path.exists() else 0
         self._recover()
         self._tend()
+        threading.Thread(target=self.requests_loop, daemon=True, name="requests").start()
         self.log(f"runner up: {len(self.agents)} agent(s) on {self.cfg['hub']}: {', '.join(self.agents) or 'none yet'}")
         try:
             while not self.stop.is_set():
@@ -1065,6 +1131,7 @@ class Runner:
                     seen = mtime
                     self.reload()
                 self._tend()
+                self._watch_limits()
                 self.report_status()
                 if self.unacked:
                     self._flush_acks()

@@ -177,6 +177,8 @@ class Api:
                 c.actor, c.body.get("agents"), c.body.get("wait", 0), c.body.get("lease", 1800),
                 c.body.get("limit", 50)), "user"),
             R("POST", "/api/agents/presence", lambda c: s.set_presence(c.actor, c.body.get("agents")), "user"),
+            R("POST", "/api/agents/requests", lambda c: s.runner_requests(
+                c.actor, c.body.get("agents"), c.body.get("wait", 0)), "user"),
             R("GET", "/api/agents/settings", lambda c: s.agent_settings(c.actor, _csv(c.q.get("agents"))), "user"),
             R("POST", "/api/deliveries/ack", lambda c: s.ack_deliveries(
                 c.actor, c.body.get("ids"), c.body.get("outcome", "done"), c.body.get("note", "")), "user"),
@@ -227,6 +229,8 @@ class Api:
             R("DELETE", "/api/projects/([^/]+)", lambda c: s.delete_project(c.actor, c.m[0], c.q.get("confirm")),
               "project:m", "owner"),
             R("GET", "/api/members", lambda c: s.members(c.project), "project", "viewer"),
+            R("POST", "/api/members/([a-z0-9_-]+)/limits", lambda c: s.ask_limits(c.actor, c.project, c.m[0]),
+              "project", "viewer"),
             R("PUT", "/api/members/([a-z0-9_-]+)", lambda c: s.set_member(
                 c.actor, c.project, c.m[0], c.body.get("role")), "project", "maintainer"),
             R("DELETE", "/api/members/([a-z0-9_-]+)", lambda c: s.remove_member(c.actor, c.project, c.m[0]) or {"ok": True},

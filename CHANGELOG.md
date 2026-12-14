@@ -6,8 +6,13 @@
 
 - **Usage limits on the agent card.** Hovering an agent's name, and `hub agent show`, now also show how much of the
   usage limits of the login it runs on is spent (the 5-hour and weekly windows of a Claude or Codex subscription)
-  and when each resets. Agents on the same login share the figures, and any one's turn refreshes them. The figures
-  are what the tool reported at that login's last turn; Gemini CLI reports none.
+  and when each resets. Agents on the same login share the figures. Gemini CLI reports none.
+- **Those figures stay current between turns.** A login is often used outside the hub as well, so the runner no
+  longer relies on agents' turns alone: every few seconds it reads what Claude Code and Codex keep on the machine
+  for any of their sessions, and when someone opens an agent's card (and every ten minutes otherwise) it asks the
+  tool itself (`claude -p /usage`, Codex's `account/rateLimits/read`). Neither calls a model, so it costs no
+  usage, and the hub never handles the login. The card says how old the figures are. Runner settings
+  `limits_every` (10 seconds) and `limits_ask_every` (600 seconds, 0 for only when someone looks).
 
 - **Private remote access.** `hub remote setup` gives the hub an HTTPS address on your Tailscale network, so phones
   and laptops that joined it can open the hub from anywhere while the internet cannot see it. `hub remote status`

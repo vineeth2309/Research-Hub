@@ -52,6 +52,7 @@ function LimitBars({ limits, runtime }: { limits?: UsageLimits; runtime?: string
   if (!limits?.windows?.length) return null;
   const now = Date.now();
   const shared = limits.shared ?? [];
+  const old = limits.at ? now - new Date(limits.at).getTime() > 15 * 60 * 1000 : false;
   return (
     <div className="space-y-2 border-t pt-2.5" data-testid="usage-limits">
       {limits.windows.map((w) => {
@@ -69,9 +70,24 @@ function LimitBars({ limits, runtime }: { limits?: UsageLimits; runtime?: string
       })}
       <p className="text-[11px] text-muted-foreground">
         {TOOL[runtime ?? ""] ?? "Its tool"} login{limits.plan ? ` (${limits.plan})` : ""}{shared.length ? `, shared with ${shared.join(", ")}` : ""}{limits.at ? ` · as of ${ago(limits.at)}` : ""}
+        {old && <span className="text-warning" data-testid="limits-old"> · may be out of date</span>}
       </p>
     </div>
   );
+}
+
+/** While an agent's card is open: ask its runner for the login's current limits, and show them when they arrive.
+ *  The runner asks the agent's tool, which calls no model; the hub lets one request through every few seconds. */
+function useFreshLimits(name: string, open: boolean) {
+  const qc = useQueryClient();
+  React.useEffect(() => {
+    if (!open) return;
+    const again = () => qc.invalidateQueries({ queryKey: ["members"] });
+    api("POST", `/api/members/${name}/limits`).catch(() => undefined);
+    again();
+    const timers = [3000, 6000, 10000, 16000].map((ms) => window.setTimeout(again, ms));
+    return () => timers.forEach((t) => window.clearTimeout(t));
+  }, [name, open, qc]);
 }
 
 /** What changes on its next turn: the owner picked something the agent has not run on yet. */
@@ -114,6 +130,7 @@ export function AgentName({ name, className, children }: { name: string; classNa
   const [hover, setHover] = React.useState(false);
   const [panel, setPanel] = React.useState(false);
   const timer = React.useRef<number>();
+  useFreshLimits(name, (hover || panel) && m?.kind === "agent");
   if (!m || m.kind !== "agent") return <span className={className}>{children ?? name}</span>;
   const enter = () => { window.clearTimeout(timer.current); timer.current = window.setTimeout(() => setHover(true), 250); };
   const leave = () => { window.clearTimeout(timer.current); timer.current = window.setTimeout(() => setHover(false), 150); };
