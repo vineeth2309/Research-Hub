@@ -51,6 +51,12 @@ export interface AgentInfo {
   configured?: { model: string; effort: string };
   options?: { id: string; efforts: string[]; window?: number }[];
   last_turn?: { at: string; took: number; status: string };
+  limits?: UsageLimits;
+}
+/** How much of the usage limits of the login an agent runs on is spent, as its tool last reported. */
+export interface UsageLimits {
+  status?: string; at?: string; plan?: string; login?: string; shared?: string[];
+  windows: { key: string; minutes?: number | null; used: number; resets?: string; status?: string }[];
 }
 export interface Presence { state: "idle" | "working" | "paused" | "error" | "stopped" | "offline"; note: string; until: string; updated: string; info?: AgentInfo }
 export interface Member { name: string; kind: "agent" | "human"; display: string; model: string; focus: string; owner: string; status: string; last_seen: string; role: Role; running: number; presence?: Presence | null; settings?: { model: string; effort: string; updated: string } }

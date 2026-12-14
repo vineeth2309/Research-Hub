@@ -892,3 +892,194 @@ def test_owner_sets_model_and_compacts_from_the_hub(site, tmp_path, monkeypatch)
     finally:
         r.stop.set()
         t.join(timeout=30)
+
+
+# ---- usage limits of the login an agent runs on
+
+CLAUDE_EVENT = {"status": "allowed", "resetsAt": 1797261600, "rateLimitType": "five_hour", "unifiedWindows": {
+    "seven_day": {"utilization": 0.66, "resetsAt": 1797418800, "status": "allowed"},
+    "five_hour": {"utilization": 0.28, "resetsAt": 1797261600, "status": "allowed"}}}
+CODEX_LIMITS = {"limit_id": "codex", "primary": {"used_percent": 41.0, "window_minutes": 300, "resets_at": 1797261722},
+                "secondary": {"used_percent": 65.0, "window_minutes": 10080, "resets_at": 1797681860},
+                "plan_type": "plus", "rate_limit_reached_type": None}
+
+
+def test_usage_limits_are_read_from_what_the_tools_report():
+    from research_hub import agentinfo
+    got = agentinfo.claude_limits(CLAUDE_EVENT, "2026-12-14T10:00:00+00:00")
+    assert got["status"] == "allowed" and got["at"] == "2026-12-14T10:00:00+00:00"
+    assert [(w["key"], w["minutes"], w["used"], w["resets"]) for w in got["windows"]] == [
+        ("five_hour", 300, 28.0, "2026-12-14T15:20:00+00:00"), ("seven_day", 10080, 66.0, "2026-12-16T11:00:00+00:00")]
+    # a window this code does not know is still shown, after the known ones; nonsense is dropped, not guessed
+    odd = agentinfo.claude_limits({"unifiedWindows": {"seven_day_big": {"utilization": 1.4, "resetsAt": None},
+                                                      "five_hour": {"utilization": "0.5"}, "x": {"utilization": None},
+                                                      "y": "soon", "z": {"utilization": True}}})
+    assert [(w["key"], w["minutes"], w["used"], w["resets"]) for w in odd["windows"]] == [
+        ("five_hour", 300, 50.0, ""), ("seven_day_big", None, 100.0, "")]
+    for junk in (None, "x", [], {}, {"status": "allowed"}, {"unifiedWindows": []}, {"unifiedWindows": {"a": {}}}):
+        assert agentinfo.claude_limits(junk) == {}
+    # a turn refused at the limit names only the window that ran out
+    full = agentinfo.claude_limits({"status": "rejected", "resetsAt": 1797261600, "rateLimitType": "five_hour"})
+    assert full["partial"] and full["status"] == "rejected"
+    assert [(w["key"], w["used"], w["status"]) for w in full["windows"]] == [("five_hour", 100.0, "rejected")]
+
+    got = agentinfo.codex_limits(CODEX_LIMITS, "2026-12-14T10:58:33+00:00")
+    assert (got["status"], got["plan"]) == ("allowed", "plus")
+    assert [(w["minutes"], w["used"], w["resets"]) for w in got["windows"]] == [
+        (300, 41.0, "2026-12-14T15:22:02+00:00"), (10080, 65.0, "2026-12-19T12:04:20+00:00")]
+    assert agentinfo.codex_limits({**CODEX_LIMITS, "rate_limit_reached_type": "primary"})["status"] == "rejected"
+    for junk in (None, [], {}, {"primary": None}, {"primary": {"window_minutes": 300}}, {"primary": {"used_percent": "x"}}):
+        assert agentinfo.codex_limits(junk) == {}
+
+
+def test_claude_output_is_read_line_by_line():
+    lines = [json.dumps({"type": "system", "subtype": "init"}), "not json", json.dumps(["a", "list"]),
+             json.dumps({"type": "rate_limit_event", "rate_limit_info": CLAUDE_EVENT}),
+             json.dumps({"type": "assistant", "message": {"content": "hi"}}),
+             json.dumps({"type": "result", "result": "done", "session_id": "s1", "total_cost_usd": 0.1,
+                         "modelUsage": {"m": {"contextWindow": 5}}})]
+    res = hubrunner._parse_claude(0, "\n".join(lines), "", None)
+    assert (res.status, res.session, res.output) == ("ok", "s1", "done")
+    assert res.usage["modelUsage"] == {"m": {"contextWindow": 5}} and res.usage["cost_usd"] == 0.1
+    assert [w["used"] for w in res.limits["windows"]] == [28.0, 66.0]
+    # the older one-object output, and no limit event at all
+    res = hubrunner._parse_claude(0, json.dumps({"result": "ok", "session_id": "s2"}), "", None)
+    assert (res.status, res.session, res.limits) == ("ok", "s2", {})
+    # refused at the limit: paused as before, and the limits still come through
+    lines = [json.dumps({"type": "rate_limit_event", "rate_limit_info": {
+                "status": "rejected", "resetsAt": 1797261600, "rateLimitType": "five_hour"}}),
+             json.dumps({"type": "result", "is_error": True, "session_id": "s1",
+                         "result": "You've hit your 5-hour limit · resets 5:20pm (UTC)"})]
+    res = hubrunner._parse_claude(1, "\n".join(lines), "", "s1")
+    assert res.status == "rate_limited" and res.resume_at and res.limits["windows"][0]["used"] == 100.0
+    # cut off before any result
+    res = hubrunner._parse_claude(1, json.dumps({"type": "system", "subtype": "init"}), "boom", "s9")
+    assert (res.status, res.session) == ("crashed", "s9") and "boom" in res.output
+    assert hubrunner._parse_claude(1, "", "please log in", None).status == "auth_failed"
+
+
+FAKE_CLAUDE_LIMITS = textwrap.dedent('''\
+    #!/usr/bin/env python3
+    """Stands in for Claude Code's line-by-line output, with the usage limits the file $LIMITS holds."""
+    import json, os, pathlib, sys
+    args = sys.argv[1:]
+    assert args[args.index("--output-format") + 1] == "stream-json" and "--verbose" in args
+    sid = args[args.index("--resume") + 1] if "--resume" in args else "sess-" + os.environ["HUB_AGENT"]
+    n = len(os.listdir(os.environ["CALLS"]))
+    pathlib.Path(os.environ["CALLS"], f"{n:03d}.json").write_text(json.dumps({"agent": os.environ["HUB_AGENT"]}))
+    info = json.loads(pathlib.Path(os.environ["LIMITS"]).read_text())
+    print(json.dumps({"type": "system", "subtype": "init", "session_id": sid}))
+    if info:
+        print(json.dumps({"type": "rate_limit_event", "rate_limit_info": info}))
+    if info and info.get("status") == "rejected":
+        print(json.dumps({"type": "result", "is_error": True, "session_id": sid,
+                          "result": "You've hit your 5-hour limit · resets in 45 minutes"}))
+        sys.exit(1)
+    print(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "ok"}]}}))
+    print(json.dumps({"type": "result", "result": "ok", "session_id": sid}))
+''')
+
+FAKE_CODEX_LIMITS = textwrap.dedent('''\
+    #!/usr/bin/env python3
+    """Stands in for Codex: answers, and writes a session file with the limits the file $CODEX_LIMITS holds."""
+    import json, os, pathlib, sys
+    from datetime import datetime, timezone
+    args = sys.argv[1:]
+    sid = args[args.index("resume") + 1] if "resume" in args else "thread-1"
+    log = pathlib.Path.home() / ".codex" / "sessions" / "2026" / "12" / "14" / f"rollout-x-{sid}.jsonl"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    limits = json.loads(pathlib.Path(os.environ["CODEX_LIMITS"]).read_text())
+    with log.open("a") as f:
+        f.write(json.dumps({"type": "turn_context", "payload": {"model": "gpt-test"}}) + "\\n")
+        f.write(json.dumps({"timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                            "type": "event_msg", "payload": {"type": "token_count", "rate_limits": limits, "info": {
+                                "last_token_usage": {"input_tokens": 90, "output_tokens": 10},
+                                "model_context_window": 1000}}}) + "\\n")
+    print(json.dumps({"type": "thread.started", "thread_id": sid}))
+    print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "ok"}}))
+    print(json.dumps({"type": "turn.completed", "usage": {}}))
+''')
+
+
+def test_usage_limits_of_a_login_show_on_every_agent_that_uses_it(site, tmp_path, monkeypatch, capsys):
+    home, calls, bin_dir = tmp_path / "home", tmp_path / "calls", tmp_path / "bin"
+    for d in (home, calls, bin_dir):
+        d.mkdir()
+    for tool, text in (("claude", FAKE_CLAUDE_LIMITS), ("codex", FAKE_CODEX_LIMITS)):
+        (bin_dir / tool).write_text(text)
+        (bin_dir / tool).chmod(0o755)
+    claude_file, codex_file = tmp_path / "claude-limits.json", tmp_path / "codex-limits.json"
+    soon = int(time.time()) + 3600
+    event = lambda five, week: {"status": "allowed", "unifiedWindows": {  # noqa: E731
+        "five_hour": {"utilization": five, "resetsAt": soon, "status": "allowed"},
+        "seven_day": {"utilization": week, "resetsAt": soon + 86400, "status": "allowed"}}}
+    claude_file.write_text(json.dumps(event(0.28, 0.66)))
+    codex_file.write_text(json.dumps({**CODEX_LIMITS, "primary": {**CODEX_LIMITS["primary"], "resets_at": soon}}))
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+    monkeypatch.setenv("CALLS", str(calls))
+    monkeypatch.setenv("LIMITS", str(claude_file))
+    monkeypatch.setenv("CODEX_LIMITS", str(codex_file))
+    for name in ("scout", "pilot", "coder", "plain"):
+        site.agent(name)
+    env = ["CALLS", "LIMITS", "CODEX_LIMITS"]
+    agents = {"scout": {"runtime": "claude", "env": env}, "pilot": {"runtime": "claude", "env": env},
+              "coder": {"runtime": "codex", "env": env}, "plain": {}}
+    r, _ = _runner(site, tmp_path, agents)
+    t = threading.Thread(target=r.run, daemon=True)
+    t.start()
+    limits = lambda n: ((next(m for m in site.ada.get("/api/members") if m["name"] == n)["presence"] or {})  # noqa: E731
+                        .get("info") or {}).get("limits") or {}
+    used = lambda n: [w["used"] for w in limits(n).get("windows") or []]  # noqa: E731
+    try:
+        # one agent's turn is enough: the other agent on the same login shows the same figures
+        site.ada.post("/api/channels/general/messages", {"body": "@scout hi"})
+        _wait(lambda: used("scout") == [28.0, 66.0] and used("pilot") == [28.0, 66.0])
+        got = limits("pilot")
+        assert (got["login"], got["shared"], got["status"]) == ("claude", ["scout"], "allowed")
+        assert [w["minutes"] for w in got["windows"]] == [300, 10080] and got["at"]
+        assert limits("scout")["shared"] == ["pilot"]
+        assert limits("coder") == {} and limits("plain") == {}  # other logins: nothing known yet
+
+        # Codex keeps its own limits, from its own session file
+        site.ada.post("/api/channels/general/messages", {"body": "@coder hi"})
+        _wait(lambda: used("coder") == [41.0, 65.0])
+        assert (limits("coder")["login"], limits("coder")["shared"], limits("coder")["plan"]) == ("codex", [], "plus")
+        assert used("scout") == [28.0, 66.0]
+
+        # the next turn on the login brings newer figures for everyone on it
+        claude_file.write_text(json.dumps(event(0.5, 0.7)))
+        site.ada.post("/api/channels/general/messages", {"body": "@pilot hi"})
+        _wait(lambda: used("scout") == [50.0, 70.0] and used("pilot") == [50.0, 70.0])
+
+        monkeypatch.setenv("HUB_URL", site.url)
+        monkeypatch.setenv("HUB_TOKEN", site.ada_key)
+        capsys.readouterr()
+        assert cli(["--project", "demo", "agent", "show", "scout"]) == 0
+        out = capsys.readouterr().out
+        assert "5-hour limit  50% used, resets" in out and "weekly limit  70% used" in out
+        assert "claude login, shared with pilot" in out
+
+        # a tool that stops reporting limits leaves the last known figures in place
+        claude_file.write_text("{}")
+        site.ada.post("/api/channels/general/messages", {"body": "@scout again"})
+        _wait(lambda: len(list(calls.iterdir())) == 3)
+        _wait(lambda: site.log("scout")[0]["status"] == "done")
+        assert used("pilot") == [50.0, 70.0]
+
+        # refused at the limit: both agents pause, the window that ran out shows full, the other is kept
+        claude_file.write_text(json.dumps({"status": "rejected", "resetsAt": soon, "rateLimitType": "five_hour"}))
+        site.ada.post("/api/channels/general/messages", {"body": "@scout once more"})
+        _wait(lambda: used("pilot") == [100.0, 70.0])
+        assert limits("pilot")["status"] == "rejected" and limits("pilot")["windows"][0]["status"] == "rejected"
+        state = lambda n: next(m for m in site.ada.get("/api/members") if m["name"] == n)["presence"]["state"]  # noqa: E731
+        _wait(lambda: state("scout") == "paused" and state("pilot") == "paused")
+        assert state("coder") != "paused" and used("coder") == [41.0, 65.0]
+    finally:
+        r.stop.set()
+        t.join(timeout=30)
+
+    # a runner that starts again still knows the limits, before any agent takes a turn
+    again, _ = _runner(site, tmp_path, agents)
+    assert [w["used"] for w in again.limits["claude"]["windows"]] == [100.0, 70.0]
+    assert [w["used"] for w in again.limits["codex"]["windows"]] == [41.0, 65.0]

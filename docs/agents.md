@@ -220,6 +220,11 @@ hub agent fresh agent-1                                       # saves NOTES.md, 
 ```
 
 A new model is used from the agent's next turn, in the same session. Compacting and fresh sessions run between turns.
+
+The card and `hub agent show` also list the usage limits of the login the agent's tool runs on: how much of each
+window (5-hour, weekly) is spent and when it resets. Claude Code and Codex report these with every turn; Gemini CLI
+does not. Agents that share a login share its limits, so one agent's turn refreshes the figures for all of them.
+They are as fresh as that login's last turn, and anything else you run on the same login counts against them too.
 Claude Code compacts in place; Codex and Gemini CLI cannot compact on request, so the agent saves its notes and starts
 a fresh session that reads them. A setting on the hub wins over `model` / `effort` in the runner config.
 

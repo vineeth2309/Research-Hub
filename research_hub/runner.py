@@ -148,6 +148,7 @@ class TurnResult:
     resume_at: float | None = None
     output: str = ""
     usage: dict = field(default_factory=dict)
+    limits: dict = field(default_factory=dict)  # the login's usage limits, when the tool reported them with the turn
 
 
 def _path(p) -> Path:
@@ -409,7 +410,7 @@ def run_turn(spec: AgentSpec, prompt: str, session: str | None, env: dict, hub_u
     if not spec.personal_setup:
         access = OWN_SETUP_ARGS.get(spec.runtime, []) + access
     if spec.runtime == "claude":
-        cmd = ["claude", "-p", prompt, "--output-format", "json"]
+        cmd = ["claude", "-p", prompt, "--output-format", "stream-json", "--verbose"]
         if session:
             cmd += ["--resume", session]
         if spec.model:
@@ -457,18 +458,32 @@ def run_turn(spec: AgentSpec, prompt: str, session: str | None, env: dict, hub_u
 
 
 def _parse_claude(code, out, err, session) -> TurnResult:
-    try:
-        res = json.loads(out.strip().splitlines()[-1]) if out.strip() else {}
-    except ValueError:
-        res = {}
+    """Claude Code prints one JSON event per line; the turn's outcome is the ``result`` event, and a
+    ``rate_limit_event`` says how much of the login's usage limits is spent."""
+    res, limits = {}, {}
+    for line in out.splitlines():
+        if not line.startswith("{"):
+            continue
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        if ev.get("type") == "rate_limit_event":
+            limits = agentinfo.claude_limits(ev.get("rate_limit_info")) or limits
+        elif ev.get("type", "result") == "result":
+            res = ev
     text = str(res.get("result") or "") + "\n" + err
     sid = res.get("session_id") or session
     usage = {"cost_usd": res.get("total_cost_usd"), **(res.get("usage") or {}), "modelUsage": res.get("modelUsage") or {}}
     if code == 0 and res and not res.get("is_error"):
-        return TurnResult("ok", session=sid, output=str(res.get("result") or ""), usage=usage)
-    return _limited(text) or TurnResult(
+        return TurnResult("ok", session=sid, output=str(res.get("result") or ""), usage=usage, limits=limits)
+    bad = _limited(text) or TurnResult(
         "auth_failed" if re.search(r"(log ?in|authenticat|api key|unauthori[sz]ed)", text, re.I) else "crashed",
         session=sid, output=(text or out)[-2000:], usage=usage)
+    bad.limits = limits
+    return bad
 
 
 def _parse_codex(code, out, err, session) -> TurnResult:
@@ -547,6 +562,8 @@ class Runner:
         self.lock = threading.Lock()
         self.stop = threading.Event()
         self.paused: dict[str, float] = {}       # pool -> time the limit lifts
+        self.limits_path = config["state_dir"] / "limits.json"
+        self.limits: dict[str, dict] = self._load_limits()  # pool -> the login's usage limits, as last reported
         self.turn_times: dict[str, list] = {n: [] for n in self.agents}
         self.notes: dict[str, list] = {n: [] for n in self.agents}
         self.retired: dict[str, threading.Event] = {}  # agent -> set when its loop should finish (config changed)
@@ -671,13 +688,52 @@ class Runner:
             if spec.pool == pool and not self.inflight.get(name):
                 self._set_status(name, "paused", note, until)
 
+    def _load_limits(self) -> dict:
+        try:
+            data = json.loads(self.limits_path.read_text())
+        except (OSError, ValueError):
+            return {}
+        return {k: v for k, v in data.items() if isinstance(v, dict)} if isinstance(data, dict) else {}
+
+    def _note_limits(self, pool: str, limits: dict | None):
+        """Keep the newest usage limits reported for a login. Every agent on that login shows the same ones."""
+        if not limits or not limits.get("windows"):
+            return
+        with self.lock:
+            old = self.limits.get(pool) or {}
+            if old.get("at", "") > limits.get("at", "") or old == limits:
+                return
+            if limits.get("partial"):  # only the window that ran out: keep what is known about the others
+                named = {w["key"] for w in limits["windows"]}
+                rest = [w for w in old.get("windows") or [] if w["key"] not in named]
+                limits = {k: v for k, v in {**old, **limits}.items() if k != "partial"}
+                limits["windows"] = sorted(limits["windows"] + rest,
+                                           key=lambda w: (w["minutes"] is None, w["minutes"] or 0, w["key"]))
+            self.limits[pool] = limits
+            try:
+                tmp = self.limits_path.with_suffix(".tmp")
+                tmp.write_text(json.dumps(self.limits))
+                tmp.replace(self.limits_path)
+            except OSError:
+                pass
+        self._status_dirty.set()
+
+    def _info_for(self, name: str) -> dict:
+        info = dict(self.info[name])
+        spec = self.agents.get(name)
+        limits = self.limits.get(spec.pool) if spec else None
+        if limits:
+            info["limits"] = {**limits, "login": spec.pool,
+                              "shared": sorted(n for n, o in self.agents.items() if o.pool == spec.pool and n != name)}
+        return info
+
     def report_status(self, force=False):
         """Send the agents' status to the hub when it changed, and at least once a minute so the hub can tell a
         runner that stopped from one with nothing to do."""
         if not (force or self._status_dirty.is_set() or time.time() - self._status_sent > 60) or not self.status:
             return
         self._status_dirty.clear()
-        payload = {name: {**st, **({"info": self.info[name]} if name in self.info else {})}
+        payload = {name: {**st, **({"info": self._info_for(name)} if name in self.info else {})}
                    for name, st in self.status.items()}
         try:
             self.hub(timeout=15).post("/api/agents/presence", {"agents": payload})
@@ -727,6 +783,7 @@ class Runner:
             if isinstance(u, dict) and u.get("contextWindow"):
                 self.windows[model] = int(u["contextWindow"])
         seen = agentinfo.last_turn(spec.runtime, st.get("session"), usage)
+        self._note_limits(spec.pool, (res.limits if res else None) or seen.get("limits"))
         info = dict(self.info.get(spec.name) or {})
         info.update(runtime=spec.runtime, machine=agentinfo.machine(), options=agentinfo.catalog(spec.runtime),
                     compact="native" if spec.runtime == "claude" else "notes", turns=st.get("turns", 0),

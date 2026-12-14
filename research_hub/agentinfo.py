@@ -7,6 +7,8 @@ Each tool already records this; nothing here asks a model anything:
   the turn's own result (the model's context window).
 - Codex: the session file ``~/.codex/sessions/**/rollout-*-<thread>.jsonl`` (model, thinking level, tokens of the
   last request, context window) and ``~/.codex/models_cache.json`` (models and the levels each supports).
+- Usage limits of the login a tool runs on: Claude Code reports them in each turn's output (``rate_limit_event``),
+  Codex in the session file (``rate_limits``). Gemini CLI reports none.
 - Gemini CLI: the chat file ``~/.gemini/tmp/*/chats/session-*-<id8>.jsonl`` (model and tokens of each reply) and
   ``gemini --list-models`` (models and their context windows).
 """
@@ -19,6 +21,7 @@ import os
 import re
 import socket
 import subprocess
+from datetime import datetime, timezone
 from pathlib import Path
 
 CLAUDE_MODELS = ("claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2")
@@ -91,6 +94,84 @@ def catalog(runtime: str) -> list[dict]:
     return out
 
 
+# ---- how much of its login's usage limits are spent
+
+WINDOW_MINUTES = {"five_hour": 300, "seven_day": 10080}
+
+
+def _iso(ts) -> str:
+    try:
+        return datetime.fromtimestamp(float(ts), timezone.utc).isoformat(timespec="seconds")
+    except (TypeError, ValueError, OverflowError, OSError):
+        return ""
+
+
+def _window(key, minutes, used, resets, status="") -> dict | None:
+    """One limit window: ``used`` in percent (0-100), ``resets`` as a UTC time."""
+    try:
+        used = round(min(max(float(used), 0.0), 100.0), 1)
+    except (TypeError, ValueError):
+        return None
+    try:
+        minutes = int(minutes) if minutes else None
+    except (TypeError, ValueError):
+        minutes = None
+    return {"key": str(key)[:40], "minutes": minutes, "used": used, "resets": _iso(resets) if resets else "",
+            "status": str(status or "")[:20]}
+
+
+def claude_limits(info, at: str = "") -> dict:
+    """The limits Claude Code reports with a turn (``rate_limit_info`` of its ``rate_limit_event``), as
+    {status, windows: [{key, minutes, used, resets, status}], at}; {} when it reports no windows."""
+    if not isinstance(info, dict):
+        return {}
+    stamp = at or datetime.now(timezone.utc).isoformat(timespec="seconds")
+    if not isinstance(info.get("unifiedWindows"), dict):
+        # a turn refused at the limit names only the window that ran out
+        if info.get("status") == "rejected" and info.get("rateLimitType"):
+            key = str(info["rateLimitType"])
+            win = _window(key, WINDOW_MINUTES.get(key), 100, info.get("resetsAt"), "rejected")
+            return {"status": "rejected", "windows": [win], "at": stamp, "partial": True} if win else {}
+        return {}
+    windows = []
+    for key, w in info["unifiedWindows"].items():
+        if not isinstance(w, dict) or isinstance(w.get("utilization"), bool):
+            continue
+        try:
+            used = float(w.get("utilization")) * 100  # reported as a share of the limit, 0 to 1
+        except (TypeError, ValueError):
+            continue
+        win = _window(key, WINDOW_MINUTES.get(key), used, w.get("resetsAt"), w.get("status"))
+        if win:
+            windows.append(win)
+    if not windows:
+        return {}
+    windows.sort(key=lambda w: (w["minutes"] is None, w["minutes"] or 0, w["key"]))
+    return {"status": str(info.get("status") or "")[:20], "windows": windows, "at": stamp}
+
+
+def codex_limits(rate_limits, at: str = "") -> dict:
+    """The same from the ``rate_limits`` Codex writes to its session file after each request."""
+    if not isinstance(rate_limits, dict):
+        return {}
+    windows = []
+    for key in ("primary", "secondary"):
+        w = rate_limits.get(key)
+        if not isinstance(w, dict) or isinstance(w.get("used_percent"), bool):
+            continue
+        win = _window(key, w.get("window_minutes"), w.get("used_percent"), w.get("resets_at"))
+        if win:
+            windows.append(win)
+    if not windows:
+        return {}
+    windows.sort(key=lambda w: (w["minutes"] is None, w["minutes"] or 0, w["key"]))
+    out = {"status": "rejected" if rate_limits.get("rate_limit_reached_type") else "allowed", "windows": windows,
+           "at": (at or datetime.now(timezone.utc).isoformat(timespec="seconds"))}
+    if rate_limits.get("plan_type"):
+        out["plan"] = str(rate_limits["plan_type"])[:40]
+    return out
+
+
 # ---- what the last turn ran on
 
 def last_turn(runtime: str, session: str | None, result_usage: dict | None = None) -> dict:
@@ -141,8 +222,17 @@ def _codex(session: str) -> dict:
         return {}
     model = effort = ""
     used = window = None
+    limits: dict = {}
     for e in reversed(_tail_lines(path)):
         p = e.get("payload") or {}
+        if not limits and p.get("type") == "token_count" and p.get("rate_limits"):
+            stamp = str(e.get("timestamp") or "")
+            try:
+                stamp = datetime.fromisoformat(stamp.replace("Z", "+00:00")).astimezone(timezone.utc).isoformat(
+                    timespec="seconds")
+            except ValueError:
+                stamp = ""
+            limits = codex_limits(p["rate_limits"], stamp)
         if used is None and p.get("type") == "token_count" and p.get("info"):
             last = p["info"].get("last_token_usage") or {}
             used = int(last.get("input_tokens", 0)) + int(last.get("output_tokens", 0))
@@ -153,7 +243,10 @@ def _codex(session: str) -> dict:
             effort = (p.get("thread_settings") or {}).get("reasoning_effort") or ""
         if model and effort and used is not None:
             break
-    return {"model": model, "effort": effort, "context": {"used": used, "window": window}}
+    out = {"model": model, "effort": effort, "context": {"used": used, "window": window}}
+    if limits:
+        out["limits"] = limits
+    return out
 
 
 def _gemini(session: str) -> dict:

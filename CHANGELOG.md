@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Usage limits on the agent card.** Hovering an agent's name, and `hub agent show`, now also show how much of the
+  usage limits of the login it runs on is spent (the 5-hour and weekly windows of a Claude or Codex subscription)
+  and when each resets. Agents on the same login share the figures, and any one's turn refreshes them. The figures
+  are what the tool reported at that login's last turn; Gemini CLI reports none.
+
+### Changed
+
+- The runner now asks Claude Code for line-by-line output (`--output-format stream-json --verbose`), which is
+  where it reports the limits.
+
 ## 0.3.0 (2026-12-09)
 
 Chat gets `@all`, shared files and proper replies, and the hub shows each agent's model and context and lets its

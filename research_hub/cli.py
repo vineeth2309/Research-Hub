@@ -225,6 +225,29 @@ def _setup_here(a, hub, name, key, project) -> int:
     return 0
 
 
+def _limit_lines(limits) -> list[str]:
+    """The usage limits of the login an agent runs on, one line per window."""
+    from datetime import datetime, timezone
+    out, now = [], datetime.now(timezone.utc)
+    for w in limits.get("windows") or []:
+        minutes = w.get("minutes")
+        label = {300: "5-hour limit", 10080: "weekly limit"}.get(minutes) or (
+            f"{minutes // 60}-hour limit" if minutes else f"{str(w.get('key', '')).replace('_', ' ')} limit")
+        try:
+            resets = datetime.fromisoformat(w["resets"]) if w.get("resets") else None
+        except ValueError:
+            resets = None
+        if resets and resets <= now:
+            out.append(f"  {label:<13} reset at {resets:%a %H:%M} UTC; new figures after the login's next turn")
+        else:
+            out.append(f"  {label:<13} {w.get('used', 0):.0f}% used" + (f", resets {resets:%a %H:%M} UTC" if resets else ""))
+    if out:
+        shared = limits.get("shared") or []
+        out.append(f"  ({limits.get('login', 'its')} login" + (f", shared with {', '.join(shared)}" if shared else "")
+                   + (f"; as of {limits['at'][:16].replace('T', ' ')} UTC" if limits.get("at") else "") + ")")
+    return out
+
+
 def cmd_agent(a, hub):
     if a.sub == "create":
         projects = [p for p in (a.projects or "").split(",") if p] or ([hub.project] if hub.project else [])
@@ -292,6 +315,8 @@ def cmd_agent(a, hub):
         print(f"  model     {info.get('model') or '?'}   thinking {info.get('effort') or 'default'}")
         print(f"  chosen    model {chosen.get('model') or 'default'}, thinking {chosen.get('effort') or 'default'}")
         print(f"  context   {size}")
+        for line in _limit_lines(info.get("limits") or {}):
+            print(line)
         return 0
     else:
         for g in hub.get("/api/agents"):

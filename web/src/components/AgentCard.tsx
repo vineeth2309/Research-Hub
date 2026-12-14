@@ -7,7 +7,7 @@ import { Field } from "@/components/ui/form";
 import { Select } from "@/components/ui/controls";
 import { Dialog, toast } from "@/components/ui/overlays";
 import { Badge, Button, Input, Textarea } from "@/components/ui/primitives";
-import { api, type AgentInfo, type Member } from "@/lib/api";
+import { api, type AgentInfo, type Member, type UsageLimits } from "@/lib/api";
 import { useHub } from "@/lib/state";
 import { ago, cn } from "@/lib/utils";
 
@@ -33,6 +33,43 @@ function ContextBar({ info }: { info?: AgentInfo }) {
       <div className="flex items-baseline justify-between text-[12px]"><span className="font-medium">Context</span><span className="font-mono text-muted-foreground">{tokens(c.used)}{c.window ? ` / ${tokens(c.window)} · ${pct!.toFixed(0)}%` : " tokens"}</span></div>
       {c.window ? <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-muted"><div className={cn("h-full rounded-full", tone)} style={{ width: `${Math.max(pct!, 1)}%` }} /></div> : null}
       <p className="mt-1 text-[11px] text-muted-foreground">{c.note ? `${c.note} · ` : ""}as of its last turn{c.at ? `, ${ago(c.at)}` : ""}</p>
+    </div>
+  );
+}
+
+const windowName = (w: UsageLimits["windows"][number]) =>
+  w.minutes === 300 ? "5-hour limit" : w.minutes === 10080 ? "Weekly limit" : w.minutes ? `${Math.round(w.minutes / 60)}-hour limit` : `${w.key.replace(/_/g, " ")} limit`;
+
+/** "15:30" today, "Tue 09:00" on another day, in the reader's own time zone. */
+function resetTime(iso: string) {
+  const d = new Date(iso);
+  const time = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  return d.toDateString() === new Date().toDateString() ? time : `${d.toLocaleDateString([], { weekday: "short" })} ${time}`;
+}
+
+/** Usage limits of the login the agent runs on. Every agent on that login spends from the same limits. */
+function LimitBars({ limits, runtime }: { limits?: UsageLimits; runtime?: string }) {
+  if (!limits?.windows?.length) return null;
+  const now = Date.now();
+  const shared = limits.shared ?? [];
+  return (
+    <div className="space-y-2 border-t pt-2.5" data-testid="usage-limits">
+      {limits.windows.map((w) => {
+        const over = w.resets ? new Date(w.resets).getTime() <= now : false;
+        const pct = Math.min(100, Math.max(0, w.used));
+        const tone = pct >= 100 || w.status === "rejected" ? "bg-danger" : pct >= 80 ? "bg-warning" : "bg-primary";
+        return (
+          <div key={w.key}>
+            <div className="flex items-baseline justify-between text-[12px]"><span className="font-medium">{windowName(w)}</span>
+              <span className="font-mono text-muted-foreground">{over ? "reset" : `${pct.toFixed(0)}% used`}</span></div>
+            <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-muted">{!over && <div className={cn("h-full rounded-full", tone)} style={{ width: `${Math.max(pct, 1)}%` }} />}</div>
+            <p className="mt-1 text-[11px] text-muted-foreground">{!w.resets ? "" : over ? `Reset at ${resetTime(w.resets)}; new figures after the next turn on this login.` : `Resets ${resetTime(w.resets)}`}</p>
+          </div>
+        );
+      })}
+      <p className="text-[11px] text-muted-foreground">
+        {TOOL[runtime ?? ""] ?? "Its tool"} login{limits.plan ? ` (${limits.plan})` : ""}{shared.length ? `, shared with ${shared.join(", ")}` : ""}{limits.at ? ` · as of ${ago(limits.at)}` : ""}
+      </p>
     </div>
   );
 }
@@ -65,6 +102,7 @@ export function AgentSummary({ m }: { m: Member }) {
       ) : <p className="text-muted-foreground">{p ? "Its runner has not reported its model yet." : "No runner has reported for this agent."}</p>}
       {next && <p className="rounded-md bg-accent px-2 py-1 text-[12px] text-accent-foreground">Switches to {next}.</p>}
       {i && <ContextBar info={i} />}
+      {i && <LimitBars limits={i.limits} runtime={i.runtime} />}
     </div>
   );
 }
